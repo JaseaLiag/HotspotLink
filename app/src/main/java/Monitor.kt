@@ -6,6 +6,7 @@ import android.net.*
 import android.os.*
 import android.provider.Settings
 import rikka.shizuku.Shizuku
+import com.topjohnwu.superuser.ipc.RootService
 
 val Context.prefs get() = getSharedPreferences("link",0)
 val Context.enabled get() = prefs.getBoolean("active",false)
@@ -14,15 +15,31 @@ fun granted() = runCatching { Shizuku.pingBinder() && Shizuku.checkSelfPermissio
 
 // Track infrastructure Wi-Fi even when a VPN or cellular connection is default.
 // Snapshots supplement callbacks on service start, wake and before dispatch.
-@Suppress("DEPRECATION")
-fun Context.wifi():Boolean {
-    val cm = getSystemService(ConnectivityManager::class.java)!!
-    return cm.allNetworks.any { n -> cm.getNetworkCapabilities(n)?.let {
-        it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-        it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-        it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-    } == true }
+// AOSP NetworkCapabilities.PARTIAL_CONNECTIVITY is not in the SDK 34 public stubs.
+private const val PARTIAL_CONNECTIVITY = 24
+data class WifiPaths(val ids:Set<Long>,val validated:Set<Long>) {
+    val usable get() = validated.isNotEmpty()
 }
+@Suppress("DEPRECATION")
+fun Context.wifiPaths():WifiPaths {
+    val cm=getSystemService(ConnectivityManager::class.java)!!
+    val all=mutableSetOf<Long>()
+    val valid=mutableSetOf<Long>()
+    for(net in cm.allNetworks) {
+        val c=cm.getNetworkCapabilities(net) ?: continue
+        if(!c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+            !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+        all.add(net.networkHandle)
+        if(c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+            !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) &&
+            !c.hasCapability(PARTIAL_CONNECTIVITY))
+            valid.add(net.networkHandle)
+    }
+    return WifiPaths(all,valid)
+}
+fun Context.wifiIds()=wifiPaths().ids
+fun Context.wifi():Boolean = wifiIds().isNotEmpty()
 fun Context.logLine(s:String) {
     val time = java.text.SimpleDateFormat("HH:mm:ss",java.util.Locale.CHINA).format(java.util.Date())
     val mode = when {
@@ -43,23 +60,40 @@ class Monitor:Service() {
     companion object {
         var running = false
             private set
-        var controlReady = false
+        @Volatile var actual:Backend?=null
             private set
+        @Volatile var uid=-1
+            private set
+        var connectionText="未连接"
+            private set
+        val controlReady get()=actual!=null
+        fun authorized()=when(actual) {
+            Backend.ROOT -> uid==0
+            Backend.SHIZUKU -> granted()
+            null -> false
+        }
     }
     private val h = Handler(Looper.getMainLooper())
+    private var air:AirRun?=null
     private val plan = SwitchPlan()
     private val retry = Reconnect()
-    private var bridge:IBinder? = null
+    private val selection by lazy { BackendPlan(runMode) }
+    private var connecting:Backend?=null
+    private var rootBindStarted=false
+    @Volatile private var bridge:IBinder? = null
     private var connection:ServiceConnection? = null
     private var busy = false
     @Volatile private var closed = false
     private val args by lazy { Shizuku.UserServiceArgs(ComponentName(this,Bridge::class.java))
-        .processNameSuffix("control").daemon(false).version(2) }
+        .processNameSuffix("control").daemon(false).version(5) }
     private val cm by lazy { getSystemService(ConnectivityManager::class.java)!! }
     private val lock by lazy { power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"HotspotLink:switch")
         .apply { setReferenceCounted(false) } }
     private val cb = object:ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(n:Network) { observe(true) }
+        override fun onAvailable(n:Network) { h.post { if(!closed) observe(wifi()) } }
+        override fun onCapabilitiesChanged(n:Network,c:NetworkCapabilities) {
+            if(air!=null) h.post { if(!closed) air?.checkNetwork() }
+        }
         override fun onLost(n:Network) { h.post { if(!closed) observe(wifi()) } }
     }
     private val events = object:BroadcastReceiver(){
@@ -70,13 +104,13 @@ class Monitor:Service() {
         }
     }
     private val ready = Shizuku.OnBinderReceivedListener { h.post {
-        if(!closed && enabled) {
+        if(!closed && enabled && connection==null && selection.choose(true)==Backend.SHIZUKU) {
             retry.reset()
-            if(bridge?.isBinderAlive!=true) connect()
+            connect()
         }
     } }
     private val dead = Shizuku.OnBinderDeadListener { h.post {
-        if(!closed && !Shizuku.pingBinder()) lostControl()
+        if(!closed && connecting==Backend.SHIZUKU && !Shizuku.pingBinder()) lostControl()
     } }
     private val timer = Runnable { evaluate() }
     private val reconnect = Runnable { connect() }
@@ -103,6 +137,7 @@ class Monitor:Service() {
         super.onCreate()
         getSystemService(NotificationManager::class.java)!!.createNotificationChannel(
             NotificationChannel("link","自动切换",NotificationManager.IMPORTANCE_LOW))
+        if(airMode) air=AirRun(this,::show,::lostControl,::fallback)
         show("正在检测 Wi-Fi")
         cm.registerNetworkCallback(NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(),cb,h)
@@ -117,77 +152,156 @@ class Monitor:Service() {
         if(!enabled) { stopSelf(); return START_NOT_STICKY }
         retry.reset()
         observe(wifi())
-        if(granted()) connect() else show("请启动 Shizuku 并授权")
+        if(bridge!=null && (!authorized() || bridge?.isBinderAlive!=true)) lostControl()
+        else if(connection==null) connect()
         return START_STICKY
     }
+    private fun available():Backend? {
+        // Do not call into a separate permission service to select direct root.
+        return selection.choose(false) ?: if(selection.mode!=RunMode.ROOT) selection.choose(granted()) else null
+    }
+    private fun status(text:String) {
+        connectionText=text
+        show(text)
+    }
     private fun connect() {
-        if(closed || !enabled || connection!=null || !granted()) return
+        if(closed || !enabled || connection!=null) return
         h.removeCallbacks(reconnect)
-        val current = object:ServiceConnection {
+        val kind=available() ?: return status(selection.waiting())
+        val current=object:ServiceConnection {
             override fun onServiceConnected(name:ComponentName,b:IBinder) {
                 val callback=this
-                h.post {
-                    if(closed || connection!==callback || !enabled) return@post
-                    if(!b.isBinderAlive || !granted()) { lostControl(); return@post }
-                    if(bridge===b) return@post
-                    h.removeCallbacks(timeout)
-                    bridge=b
-                    controlReady=true
-                    retry.reset()
-                    show("热点控制已连接")
-                    plan.refresh()
-                    evaluate()
-                }
+                // UID is reported by the remote process. Do not block the UI on Binder.
+                Thread {
+                    val remote=runCatching { b.controlValue(GET_CONTROL_UID) }.getOrDefault(-1)
+                    h.post {
+                        if(closed || connection!==callback || !enabled) {
+                            if(kind==Backend.ROOT) runCatching { RootService.unbind(callback) }
+                            return@post
+                        }
+                        if(!b.isBinderAlive || !selection.accepts(kind,remote) ||
+                            (kind==Backend.SHIZUKU && !granted())) { lostControl(); return@post }
+                        if(bridge===b) return@post
+                        h.removeCallbacks(timeout)
+                        bridge=b
+                        uid=remote
+                        actual=kind
+                        retry.reset()
+                        connectionText=when {
+                            kind==Backend.ROOT -> "Root 直连"
+                            remote==0 -> "Shizuku · Root"
+                            else -> "Shizuku · ADB"
+                        }
+                        show("热点控制已连接 · $connectionText")
+                        air?.let { it.attach(b); return@post }
+                        plan.refresh()
+                        evaluate()
+                    }
+                }.start()
             }
             override fun onServiceDisconnected(name:ComponentName) {
                 val callback=this
                 h.post { if(!closed && connection===callback) lostControl() }
             }
+            override fun onNullBinding(name:ComponentName)=onServiceDisconnected(name)
+            override fun onBindingDied(name:ComponentName)=onServiceDisconnected(name)
         }
+        connecting=kind
         connection=current
-        h.postDelayed(timeout,10000L)
-        runCatching { Shizuku.bindUserService(args,current) }.onFailure { lostControl() }
+        if(kind==Backend.ROOT) {
+            status("正在申请 Root")
+            h.postDelayed(timeout,25000L)
+            RootShell.acquire { ok ->
+                h.post {
+                    if(closed || connection!==current || !enabled) return@post
+                    if(!ok) { lostControl();return@post }
+                    rootBindStarted=true
+                    runCatching { RootService.bind(Intent(this,RootControl::class.java),current) }
+                        .onFailure { lostControl() }
+                }
+            }
+        } else {
+            status(if(selection.mode==RunMode.AUTO) "Root 不可用，正在连接 Shizuku" else "正在连接 Shizuku")
+            h.postDelayed(timeout,10000L)
+            runCatching { Shizuku.bindUserService(args,current) }.onFailure { lostControl() }
+        }
     }
     private fun detach() {
+        air?.detach()
         h.removeCallbacks(timeout)
         h.removeCallbacks(reconnect)
         val old=connection
+        val kind=connecting
         connection=null
         bridge=null
-        controlReady=false
-        if(old!=null && Shizuku.pingBinder()) {
+        actual=null
+        uid=-1
+        connecting=null
+        connectionText="未连接"
+        if(old!=null && kind==Backend.ROOT && rootBindStarted) {
+            runCatching { RootService.unbind(old) }
+        } else if(old!=null && kind==Backend.SHIZUKU && Shizuku.pingBinder()) {
             runCatching { Shizuku.unbindUserService(args,old,false) }
             runCatching { Shizuku.unbindUserService(args,old,true) }
         }
+        if(kind==Backend.ROOT) RootShell.release()
+        rootBindStarted=false
+    }
+    private fun fallback():Boolean {
+        if(closed || !enabled || actual!=Backend.ROOT || selection.mode!=RunMode.AUTO || !granted()) return false
+        show("Root 控制操作失败，尝试已授权的 Shizuku")
+        lostControl()
+        return true
     }
     private fun lostControl() {
+        val kind=connecting ?: return
+        val wasBound=bridge!=null
         detach()
         if(closed || !enabled) return
-        plan.refresh()
+        if(air==null) plan.refresh()
         if(!busy) release()
-        if(!granted()) {
-            show("等待 Shizuku 重新启动并授权")
+        if(kind==Backend.ROOT) {
+            // On a dropped live root binder, allow a single reconnect when
+            // there's no authorized backup. Never loop on a denied su request.
+            if(wasBound && (selection.mode==RunMode.ROOT || !granted())) {
+                status("Root 连接断开，正在重连")
+                h.postDelayed(reconnect,1500L)
+                return
+            }
+            selection.rejectRoot()
+            connect()
             return
         }
+        if(!granted()) return status(selection.waiting())
         val wait=retry.next()
-        if(wait==null) show("控制服务未响应，请检查 Shizuku")
+        if(wait==null) status("控制服务未响应，请检查 Shizuku")
         else {
-            show("控制服务断开，正在重连")
+            status("Shizuku 断开，正在重连")
             h.postDelayed(reconnect,wait)
         }
     }
     private fun release() { if(lock.isHeld) lock.release() }
     private fun observe(connected:Boolean) {
-        if(closed || !enabled || !plan.observe(connected,airplane(),now())) return
+        if(closed || !enabled) return
+        air?.let {
+            val before=it.networkSignature()
+            it.checkNetwork()
+            if(connection==null && before!=it.networkSignature() && available()!=null && !h.hasCallbacks(reconnect)) {
+                retry.reset()
+                connect()
+            }
+            return
+        }
+        if(!plan.observe(connected,airplane(),now())) return
         h.removeCallbacks(timer)
         if(plan.blocked) {
             if(!busy) release()
             show("飞行模式，暂不开热点")
             return
         }
-        if(granted()) {
+        if(authorized() || available()!=null) {
             lock.acquire(8000L)
-            if(connection==null) {
+            if(connection==null && !h.hasCallbacks(reconnect)) {
                 retry.reset()
                 connect()
             }
@@ -196,7 +310,7 @@ class Monitor:Service() {
         h.post(timer)
     }
     private fun evaluate() {
-        if(closed || !enabled || !plan.pending) return
+        if(closed || !enabled || air!=null || airMode || !plan.pending) return
         val connected=wifi()
         if(plan.connected!=connected || plan.airplane!=airplane()) { observe(connected); return }
         val wait=plan.delay(now()) ?: return
@@ -204,10 +318,10 @@ class Monitor:Service() {
         if(wait>0) { h.postDelayed(timer,wait); return }
         if(busy) return
         val b=bridge
-        if(b==null || !granted() || !b.isBinderAlive) {
+        if(b==null || !authorized() || !b.isBinderAlive) {
             release()
             if(b!=null) lostControl()
-            else show(if(!granted()) "等待 Shizuku 启动并授权" else "等待热点控制服务")
+            else show(connectionText)
             return
         }
         val token=plan.claim(now(),true,busy) ?: return
@@ -218,15 +332,16 @@ class Monitor:Service() {
         show(if(connected) "正在$action" else "正在$action · 已断开 ${plan.elapsed(now())} ms")
         Thread {
             val status=runCatching {
-                if(closed || !enabled || plan.generation!=token || wifi()!=connected ||
-                    (!connected && airplane()) || !granted()) "已取消"
+                if(closed || !enabled || airMode || plan.generation!=token || wifi()!=connected ||
+                    (!connected && airplane()) || bridge!==b || !authorized()) "已取消"
                 else b.switchHotspot(!connected)
             }.getOrElse { "失败 ${it.javaClass.simpleName}" }
             h.post {
                 busy=false
                 if(closed || !enabled) { release(); return@post }
-                show("$action · $status")
+                if(bridge===b) show("$action · $status")
                 if(bridge===b && !b.isBinderAlive) lostControl()
+                else if(bridge===b && controlFailure(status)) fallback()
                 observe(wifi())
                 if(plan.pending) evaluate() else release()
             }
@@ -236,6 +351,8 @@ class Monitor:Service() {
     override fun onDestroy() {
         closed=true
         running=false
+        air?.close()
+        air=null
         h.removeCallbacksAndMessages(null)
         cm.unregisterNetworkCallback(cb)
         unregisterReceiver(events)

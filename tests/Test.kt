@@ -1,6 +1,10 @@
 import liang.hotspot.link.*
 
 fun main() {
+    testBackend()
+    testRoute()
+    testReturn()
+    testAirMode()
     var count = 0
     fun expect(ok: Boolean) { count++; check(ok) { "failed at $count" } }
     val rule=Rule()
@@ -88,4 +92,394 @@ fun main() {
         if(act) due=null
     }
     println("50000 simulated events passed")
+}
+
+private fun testAirMode(){
+    var checks=0
+    fun expect(b:Boolean) { ++checks; check(b) { "LinkPolicy failure $checks" } }
+    val start=1800000000000L
+    fun parse(s:String,time:Long=start) = AirMarker.parse("1800000000.000   200  204 I AirSIMBridge: $s",start,time)
+    for(p in listOf("/v1/health","/api/events","/api/calls/events","/api/calls/status","/api/status","/api/health"))
+        expect(parse("vowlan_control_forwarded method=GET path=$p")==Signal.TRAFFIC)
+    expect(parse("vowlan_service_destroyed")==Signal.STOP)
+    expect(parse("vowlan_ready")==null)
+    expect(parse("vowlan_state paired=true agent_ready=true")==null)
+    expect(parse("vowlan_control_failed path=/api/events")==null)
+    expect(parse("vowlan_control_forwarded method=GET path=/api/sms")==null)
+    expect(parse("vowlan_control_forwarded method=GET path=/api/events",start+3001)==null)
+    expect(AirMarker.parse("1799999999.900  1 2 I AirSIMBridge: vowlan_service_destroyed",start,start)==null)
+    expect(AirMarker.parse("1800000000.000  1 2 I Other: vowlan_service_destroyed",start,start)==null)
+    fun plan(wifi:Boolean=true,state:Int=OFF,clients:Int=UNKNOWN)=LinkPolicy().apply {
+        network(wifi,false,0)
+        source(true,0)
+        hotspot(state,clients,0)
+    }
+    val a=plan(false)
+    expect(a.choose(4999).request==null)
+    expect(a.choose(5000).request==true)
+    a.network(true,false,5100)
+    expect(a.choose(5101).wake==50100L)
+    expect(a.choose(50099).request==null)
+    expect(a.choose(50100).request==true)
+    a.traffic(51000)
+    expect(a.choose(95999).request==null)
+    expect(a.choose(96000).request==true)
+    a.network(false,false,97000)
+    a.network(true,false,101999)
+    expect(a.choose(102000).request==null)
+    a.stopped(103000)
+    expect(a.choose(107999).request==null)
+    expect(a.choose(108000).request==true)
+    a.traffic(108010)
+    expect(a.choose(108030).request==null)
+    a.network(false,true,109000)
+    expect(a.choose(200000).request==null)
+    a.network(false,false,201000)
+    expect(a.choose(205999).request==null)
+    expect(a.choose(206000).request==true)
+    val b=plan(true,ON,1)
+    repeat(11) { b.traffic(it*15000L);expect(b.choose(it*15000L).request==null) }
+    b.hotspot(ON,0,151000)
+    expect(b.samples==0)
+    b.traffic(152000)
+    b.traffic(167000)
+    expect(b.choose(182000).request==null) // no third sample
+    b.traffic(182000)
+    expect(b.choose(182000).request==false)
+    b.hotspot(ON,1,182001)
+    expect(b.choose(182002).request==null)
+    b.hotspot(ON,UNKNOWN,183000)
+    repeat(5){ b.traffic(184000+it*15000L) }
+    expect(b.choose(244000).request==null)
+    b.hotspot(ON,0,245000)
+    b.traffic(246000);b.traffic(272000);b.traffic(282000)
+    expect(b.choose(282000).request==null)
+    b.traffic(302000)
+    expect(b.choose(302000).request==false)
+    b.network(true,false,303000,true)
+    expect(b.choose(303000).request==null)
+    b.traffic(302500)
+    expect(b.last==null)
+    b.traffic(303001);b.traffic(318001);b.traffic(333001)
+    expect(b.choose(333001).request==false)
+    b.source(false,333002)
+    expect(b.choose(333003).request==null)
+    b.hotspot(OFF,UNKNOWN,333003)
+    expect(b.choose(378001).request==true)
+    val c=plan(true,ON,0)
+    c.traffic(0);c.traffic(15000);c.traffic(30000)
+    expect(c.choose(30000).request==false)
+    expect(c.choose(55001).request==null)
+    c.hotspot(OFF,UNKNOWN,57000)
+    expect(c.choose(74999).request==null)
+    expect(c.choose(75000).request==true)
+    val noClients=plan(true,ON,0)
+    repeat(121) { noClients.traffic(250L*it) }
+    expect(noClients.choose(30000).request==false)
+    noClients.hotspot(ON,1,30001)
+    expect(noClients.choose(30002).request==null)
+    val timeout=plan(false,ON,0)
+    timeout.hotspot(10,UNKNOWN,120000)
+    expect(timeout.choose(120001).request==null)
+    timeout.hotspot(OFF,UNKNOWN,120500)
+    expect(timeout.choose(125499).request==null)
+    expect(timeout.choose(125500).request==true)
+    val weak=plan(true,ON,0)
+    weak.traffic(0)
+    weak.traffic(10000)
+    weak.traffic(20000)
+    weak.traffic(29999)
+    expect(weak.choose(29999).request==null)
+    weak.network(true,false,30000,true)
+    weak.traffic(30100)
+    expect(weak.choose(30100).request==null)
+    weak.traffic(45000)
+    weak.traffic(60100)
+    expect(weak.choose(60100).request==false)
+    weak.stopped(60101)
+    expect(weak.choose(60102).request==null)
+    val tries=Attempts()
+    tries.sync(true);tries.failed(0)
+    expect(tries.retryAt==15000L)
+    tries.failed(15000);expect(tries.retryAt==75000L)
+    tries.failed(75000);expect(tries.retryAt==Long.MAX_VALUE)
+    tries.sync(false);expect(tries.retryAt==0L)
+    tries.inCall(100000);expect(tries.retryAt==115000L)
+    println("$checks AirSIM checks passed")
+    val rnd=java.util.Random(1203888)
+    val p=plan()
+    var t=0L
+    var upAt=t
+    var lastPeer:Long?=null
+    var zeroAt=0L
+    var lastChange=t
+    repeat(100000){
+        t+=rnd.nextInt(12000)
+        when(rnd.nextInt(20)){
+            0,1->{
+                if(p.network(rnd.nextBoolean(),rnd.nextInt(7)==0,t)){
+                    upAt=t;lastPeer=null;lastChange=t
+                }
+            }
+            2,3->{
+                val state=if(rnd.nextInt(3)==0) OFF else ON
+                val n=if(state==ON) rnd.nextInt(4)-1 else UNKNOWN
+                if(p.ap!=state || p.clients!=n) zeroAt=t
+                p.hotspot(state,n,t)
+            }
+            4->{p.source(rnd.nextInt(4)!=0,t);lastChange=t}
+            5->{p.stopped(t);lastPeer=null;lastChange=t}
+            else->{p.traffic(t); if(p.watching && p.wifi==true && !p.flight)lastPeer=t}
+        }
+        val action=p.choose(t).request
+        if(p.flight) check(action==null)
+        if(action==false){
+            check(p.wifi==true && p.ap==ON && p.clients==0 && p.watching && p.samples>=3)
+            check(t-maxOf(zeroAt,lastChange)>=30000)
+            check(lastPeer!=null && t-lastPeer!!<=25000)
+        }
+        if(action==true) {
+            check(p.ap!=ON && t-upAt>=5000)
+            if(lastPeer!=null)check(t-lastPeer!!>=45000)
+        }
+    }
+    println("100000 simulated AirSIM events passed")
+}
+
+private fun testReturn(){
+    var n=0
+    fun expect(value:Boolean) { ++n;check(value){"RouterTrial check $n"} }
+    fun active(clients:Int=1,valid:Boolean=true,watch:Boolean=true):LinkPolicy {
+        val p=LinkPolicy(RouterTrial())
+        p.network(true,false,0)
+        p.trial!!.validation(valid)
+        p.source(watch,0)
+        p.hotspot(ON,clients,0)
+        p.choose(0)
+        return p
+    }
+    fun afterCut():LinkPolicy {
+        val p=active()
+        p.traffic(12000)
+        check(p.choose(20000).probe)
+        p.hotspot(10,UNKNOWN,20500)
+        p.hotspot(OFF,UNKNOWN,21000)
+        p.startTrial(21000,true)
+        return p
+    }
+    val p=active()
+    expect(p.choose(1).wake==20000L)
+    p.traffic(10000)
+    expect(!p.choose(19999).probe)
+    val d=p.choose(20000)
+    expect(d.probe && d.request==false)
+    p.hotspot(ON,2,20010)
+    expect(!p.choose(20010).probe)
+    p.hotspot(ON,1,30000)
+    expect(p.choose(30000).wake==50000L)
+    expect(!p.choose(50000).probe)
+    p.traffic(50010)
+    expect(p.choose(50010).probe)
+    p.trial!!.validation(false)
+    expect(p.choose(50011).request==null)
+    p.trial!!.validation(true)
+    expect(p.choose(50012).wake==70012L)
+    expect(!p.choose(70012).probe)
+    p.traffic(70013)
+    expect(p.choose(70013).probe)
+    p.network(true,false,70014,true)
+    expect(!p.choose(70015).probe)
+    for(q in listOf(active(2),active(UNKNOWN),active(1,false),active(1,true,false),active(3))) {
+        q.traffic(15000)
+        expect(q.choose(20000).request==null)
+    }
+    expect(!active().choose(60000).probe)
+    val blocked=active()
+    blocked.traffic(2000)
+    expect(!blocked.choose(27001).probe)
+    blocked.network(true,true,30000)
+    expect(blocked.choose(120000).request==null)
+
+    val s=afterCut()
+    expect(s.last==null && s.trial!!.testing)
+    s.traffic(20500)
+    s.traffic(23999)
+    expect(s.last==null)
+    expect(s.choose(24000).wake==41000L)
+    s.traffic(24000)
+    expect(s.choose(24000).wake==56000L)
+    s.traffic(28999)
+    expect(s.trial!!.testing)
+    s.traffic(29000)
+    expect(!s.trial!!.testing && s.choose(29000).request==null)
+    expect(s.choose(73999).request==null)
+    expect(s.choose(74000).request==true)
+
+    val noPeer=afterCut()
+    expect(noPeer.choose(40999).request==null)
+    expect(noPeer.choose(41000).request==true)
+    noPeer.traffic(42000)
+    expect(noPeer.choose(42000).request==true)
+    noPeer.hotspot(ON,UNKNOWN,42500)
+    noPeer.choose(42500)
+    noPeer.hotspot(ON,1,43000)
+    expect(noPeer.choose(43000).wake==621000L)
+    noPeer.traffic(620000)
+    expect(!noPeer.choose(620999).probe)
+    expect(noPeer.choose(621000).probe)
+    noPeer.hotspot(OFF,UNKNOWN,622000)
+    noPeer.startTrial(622000,true)
+    expect(noPeer.choose(642000).request==true)
+    noPeer.hotspot(ON,1,643000)
+    noPeer.choose(643000)
+    noPeer.traffic(1299000)
+    expect(!noPeer.choose(1300000).probe)
+    noPeer.network(true,false,1301000,true)
+    noPeer.trial!!.validation(true)
+    noPeer.choose(1301000)
+    noPeer.traffic(1319000)
+    expect(noPeer.choose(1321000).probe)
+
+    val one=afterCut()
+    one.traffic(40000)
+    expect(one.choose(55999).request==null)
+    expect(one.choose(56000).request==true)
+    val edge=afterCut()
+    edge.traffic(41000)
+    expect(edge.choose(41000).request==true)
+    val lostNet=afterCut()
+    lostNet.network(false,false,30000)
+    expect(lostNet.choose(34999).request==null)
+    expect(lostNet.choose(35000).request==true)
+    val lostInternet=afterCut()
+    lostInternet.trial!!.validation(false)
+    expect(lostInternet.choose(31000).request==true)
+    val lostSource=afterCut()
+    lostSource.source(false,30000)
+    expect(lostSource.choose(30000).request==true)
+    val restarted=LinkPolicy(RouterTrial(cooldownUntil=620000L,restore=true))
+    restarted.network(true,false,24000)
+    restarted.hotspot(OFF,UNKNOWN,24001)
+    expect(restarted.choose(24001).request==true)
+    val flight=afterCut()
+    flight.network(false,true,22000)
+    expect(flight.choose(30000).request==null)
+    val normal=active(0)
+    normal.traffic(1)
+    normal.traffic(15001)
+    normal.traffic(30001)
+    expect(!normal.choose(30001).probe && normal.choose(30001).request==false)
+    val old=LinkPolicy()
+    old.network(true,false,0)
+    old.hotspot(ON,1,0)
+    old.source(true,0)
+    old.traffic(12000)
+    expect(old.choose(20000).request==null)
+
+    println("$n router return checks passed")
+    val rand=java.util.Random(13001)
+    var successes=0
+    var restores=0
+    repeat(25000) {
+        val sim=afterCut()
+        var first:Long?=null
+        var ok=false
+        var t=21000L
+        repeat(rand.nextInt(7)) {
+            t+=rand.nextInt(21500)
+            val a=first
+            if(!ok && t>=24000L) {
+                if(a==null && t<41000L) first=t
+                else if(a!=null && t-a>=5000L && t<56000L) ok=true
+            }
+            sim.traffic(t)
+            sim.choose(t)
+        }
+        val decision=sim.choose(maxOf(t,56000L))
+        if(ok) {
+            check(!sim.trial!!.restore && !sim.trial!!.testing && decision.request==null)
+            successes++
+        } else {
+            check(decision.request==true && sim.trial!!.restore)
+            restores++
+        }
+    }
+    println("25000 simulated return windows passed ($successes verified, $restores back to hotspot)")
+}
+
+private fun testBackend() {
+    var n=0
+    fun verify(ok:Boolean) { n++; check(ok) { "backend selection check $n" } }
+    verify(RunMode.read(null)==RunMode.AUTO)
+    verify(RunMode.read("unknown")==RunMode.AUTO)
+    for(mode in RunMode.values()) verify(RunMode.read(mode.name)==mode)
+    val auto=BackendPlan(RunMode.AUTO)
+    verify(auto.choose(true)==Backend.ROOT)
+    verify(auto.choose(false)==Backend.ROOT)
+    verify(auto.accepts(Backend.ROOT,0))
+    verify(!auto.accepts(Backend.ROOT,2000))
+    verify(!auto.accepts(Backend.ROOT,-1))
+    verify(!auto.accepts(Backend.SHIZUKU,0))
+    verify(!auto.accepts(Backend.SHIZUKU,2000))
+    auto.rejectRoot()
+    verify(auto.choose(false)==null)
+    verify(auto.choose(true)==Backend.SHIZUKU)
+    verify(!auto.accepts(Backend.ROOT,0))
+    verify(auto.accepts(Backend.SHIZUKU,2000))
+    verify(auto.accepts(Backend.SHIZUKU,0))
+    verify(!auto.accepts(Backend.SHIZUKU,10023))
+    verify(!auto.accepts(Backend.SHIZUKU,-1))
+    verify(auto.choose(false)==null && auto.choose(true)==Backend.SHIZUKU)
+    verify(BackendPlan(RunMode.AUTO).choose(true)==Backend.ROOT)
+    val root=BackendPlan(RunMode.ROOT)
+    verify(root.choose(true)==Backend.ROOT && root.choose(false)==Backend.ROOT)
+    verify(root.accepts(Backend.ROOT,0))
+    verify(!root.accepts(Backend.SHIZUKU,0))
+    root.rejectRoot()
+    verify(root.choose(true)==null && root.choose(false)==null)
+    verify(!root.accepts(Backend.SHIZUKU,2000))
+    val sh=BackendPlan(RunMode.SHIZUKU)
+    verify(sh.choose(false)==null)
+    verify(sh.choose(true)==Backend.SHIZUKU)
+    verify(!sh.accepts(Backend.ROOT,0))
+    verify(sh.accepts(Backend.SHIZUKU,0) && sh.accepts(Backend.SHIZUKU,2000))
+    verify(controlFailure("SecurityException access denied"))
+    verify(controlFailure("系统错误 14"))
+    verify(controlFailure("失败 RemoteException"))
+    verify(!controlFailure("通话中，推迟关闭"))
+    verify(!controlFailure("已取消"))
+    verify(!controlFailure("已确认"))
+    println("$n backend checks passed")
+}
+
+private fun testRoute() {
+    var n=0
+    fun verify(ok:Boolean) { n++; check(ok) { "route evidence check $n" } }
+    fun ip(addr:String)=java.net.InetAddress.getByName(addr)
+    val keys=RouteEvidence.localKeys(listOf(ip("192.168.1.5"),ip("127.0.0.1"),ip("::1"),
+        ip("0.0.0.0"),ip("169.254.1.1"),ip("224.0.0.1")))
+    val v4="0501A8C0:1DA8"
+    val v6="0000000000000000FFFF0000$v4"
+    verify(keys==setOf(v4,v6))
+    val uid=10227
+    fun row(local:String=v4,state:String="01",owner:Int=uid)=
+        "   3: $local 00000000:0000 $state 00000000:00000000 00:00000000 00000000  $owner  0 0 1"
+    fun hit(vararg records:String)=RouteEvidence.matches(records.asSequence(),uid,keys)
+    val listen=row(state="0A")
+    verify(hit(listen,row()))
+    verify(hit("sl local_address","",row(),listen))
+    verify(hit(row(v6,"0A"),row(v6)))
+    verify(!hit(listen))
+    verify(!hit(row()))
+    verify(!hit(listen,row(owner=uid+1)))
+    verify(!hit(row(state="0A",owner=2000),row()))
+    verify(!hit(listen,row("0501A8C0:1DA9")))
+    verify(!hit(listen,row("0601A8C0:1DA8")))
+    verify(!hit(listen,row("00000000:1DA8")))
+    verify(!hit(listen,row(v6)))
+    verify(!hit(listen,row(state="06")))
+    verify(!hit("garbage", "0: $v4 x 01 ",listen))
+    verify(!RouteEvidence.matches(sequenceOf(listen,row()),uid,emptySet()))
+    verify(!RouteEvidence.matches(sequenceOf(row(state="0A",owner=0),row(owner=0)),0,keys))
+    println("$n route evidence checks passed")
 }

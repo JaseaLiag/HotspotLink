@@ -16,6 +16,30 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
     private lateinit var status:TextView
     private lateinit var battery:TextView
     private lateinit var logs:TextView
+    private lateinit var mode:CheckBox
+    private lateinit var prefer:CheckBox
+    private val options=linkedMapOf<RunMode,RadioButton>()
+    private lateinit var help:TextView
+    private lateinit var rule:TextView
+    private lateinit var feed:TextView
+    private val tick=object:Runnable {
+        override fun run(){
+            updateFeed()
+            feed.postDelayed(this,1500)
+        }
+    }
+    private fun updateFeed() {
+        if(!airMode) { feed.visibility=View.GONE;return }
+        feed.visibility=View.VISIBLE
+        val elapsed=AirRun.lastSignal?.let {
+            "最近一次 VoWLAN 活动 · ${(android.os.SystemClock.elapsedRealtime()-it)/1000} 秒前"
+        } ?: "尚未检测到 Wi-Fi 下的 VoWLAN 活动"
+        feed.text=when {
+            !enabled->"启用自动切换后，这里会显示 VoWLAN 活动和热点设备数。"
+            !Monitor.controlReady->"连接后开始监测 AirSIM 活动。"
+            else->"${AirRun.info}\n$elapsed"
+        }
+    }
     private lateinit var toggle:Button
     private lateinit var grant:Button
     private lateinit var optimize:Button
@@ -26,17 +50,40 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
     private val exempt get()=power.isIgnoringBatteryOptimizations(packageName)
     private val appUri get()=Uri.parse("package:$packageName")
     private fun refresh(){
-        val allowed=granted()
-        state.text = (if(wifi()) "Wi-Fi 已连接" else "Wi-Fi 未连接") + "    /    " + when {
-            allowed -> "Shizuku 已授权"
-            Shizuku.pingBinder() -> "等待授权"
-            else -> "Shizuku 离线"
+        val selected=runMode
+        val allowed=selected!=RunMode.ROOT && granted()
+        options.forEach { (key,button)->
+            button.isEnabled=!enabled
+            button.isChecked=selected==key
         }
+        help.text=when(selected) {
+            RunMode.AUTO -> "优先申请 Root，失败时使用已授权的 Shizuku。"
+            RunMode.ROOT -> "仅使用 Root。启用时请在手机的 Root 管理器中允许授权。"
+            RunMode.SHIZUKU -> "仅使用 Shizuku，请先启动服务并授权。"
+        } + if(enabled) "暂停后可切换方式。" else ""
+        grant.visibility=if(selected==RunMode.ROOT) View.GONE else View.VISIBLE
+        mode.isEnabled=!enabled
+        mode.isChecked=airMode
+        mode.text=if(enabled) "AirSIM 联动（暂停后可修改）" else "AirSIM 联动"
+        prefer.visibility=if(airMode) View.VISIBLE else View.GONE
+        prefer.isEnabled=!enabled
+        prefer.isChecked=preferRouter
+        rule.text=when {
+            !airMode -> "普通模式 · Wi-Fi 断开 5 秒后开热点，连接后立即关闭。"
+            preferRouter -> "外部 Wi-Fi 可上网且稳定 20 秒后，可暂时断开唯一的热点设备。若未检测到 VoWLAN 恢复，会重开热点。仅建议 iPhone 独用热点时开启。"
+            else -> "Wi-Fi 断开 5 秒或 45 秒没有 VoWLAN 活动时开热点。热点无人使用且 VoWLAN 持续稳定才关。"
+        }
+        updateFeed()
+        val link=when {
+            !enabled -> selected.title
+            !Monitor.running -> "服务启动中"
+            else -> Monitor.connectionText
+        }
+        state.text=(if(wifi()) "Wi-Fi 已连接" else "Wi-Fi 未连接")+"    /    "+link
         status.text = when {
             !enabled -> "自动切换已暂停"
-            !allowed -> "等待 Shizuku"
             !Monitor.running -> "正在启动监测"
-            !Monitor.controlReady -> "等待热点控制服务"
+            !Monitor.controlReady -> "等待连接"
             else -> "正在后台监测"
         }
         grant.text = when {
@@ -45,7 +92,7 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
             else -> "申请 Shizuku 授权"
         }
         toggle.text=if(enabled) "暂停自动切换" else "启用自动切换"
-        battery.text=if(exempt) "已允许忽略电池优化。请同时在系统中允许热点联动和 Shizuku 后台运行。"
+        battery.text=if(exempt) "已允许忽略电池优化。请在系统中允许热点联动自启动和后台运行。"
             else "电池优化可能推迟熄屏切换。可单独为热点联动申请豁免，这可能增加耗电。"
         optimize.text=if(exempt) "查看应用设置" else "允许锁屏运行"
         logs.text=prefs.getString("log","暂无记录")
@@ -92,15 +139,70 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
             setOnClickListener { action() }
             this@button.addView(this, LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(8) })
         }
-        box.label("热点联动   /   1.1",15,teal,true)
+        box.label("热点联动   /   1.4",15,teal,true)
         val overview=card()
         status=overview.label("",24,ink,true)
         state=overview.label("",14,teal)
-        overview.label("连接 Wi-Fi 时关闭热点。断开满 5 秒后开启，期间重连会取消计时。",15,muted)
+        overview.label("运行方式",16,ink,true)
+        val modes=RadioGroup(this).apply {
+            val metrics=resources.displayMetrics
+            orientation=if(metrics.widthPixels/metrics.density>=350 && resources.configuration.fontScale<=1.1f)
+                RadioGroup.HORIZONTAL else RadioGroup.VERTICAL
+            overview.addView(this)
+        }
+        for(option in RunMode.values()) {
+            val button=RadioButton(this).apply {
+                id=View.generateViewId()
+                isSaveEnabled=false
+                text=option.title
+                minHeight=dp(48)
+                textSize=14f
+                setTextColor(ink)
+                setPadding(0,0,dp(4),0)
+                isChecked=option==runMode
+            }
+            options[option]=button
+            modes.addView(button)
+        }
+        modes.setOnCheckedChangeListener { _,id ->
+            val next=options.entries.firstOrNull { it.value.id==id }?.key
+            if(!enabled && next!=null && runMode!=next) {
+                prefs.edit().putString("runMode",next.name).apply()
+                logLine("已选择 ${next.title}")
+            }
+        }
+        help=overview.label("",14,muted)
+        mode=CheckBox(this).apply {
+            isChecked=airMode
+            setTextColor(ink)
+            textSize=16f
+            setOnCheckedChangeListener { _,v->
+                if(!enabled && v!=airMode) {
+                    prefs.edit().putBoolean("airMode",v).apply()
+                    logLine(if(v) "已选择 AirSIM 联动" else "已选择普通模式")
+                }
+            }
+            overview.addView(this)
+        }
+        prefer=CheckBox(this).apply {
+            text="优先外部 Wi-Fi"
+            isChecked=preferRouter
+            setTextColor(teal)
+            textSize=16f
+            setOnCheckedChangeListener { _,v->
+                if(!enabled && v!=preferRouter) {
+                    prefs.edit().putBoolean("preferRouter",v).apply()
+                    logLine(if(v) "已允许尝试切回外部 Wi-Fi" else "已停用主动试切")
+                }
+            }
+            overview.addView(this)
+        }
+        rule=overview.label("",15,muted)
+        feed=overview.label("",14,teal)
         toggle=overview.button(true) {
             val start=!enabled
             val i=Intent(this,Monitor::class.java)
-            if(start && !granted()) {
+            if(start && runMode==RunMode.SHIZUKU && !granted()) {
                 Toast.makeText(this,"请先授权 Shizuku",Toast.LENGTH_SHORT).show()
                 return@button
             }
@@ -117,6 +219,7 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
                 if(launch!=null) startActivity(launch) else logLine("请先安装并启动 Shizuku")
             } else runCatching { Shizuku.requestPermission(7) }.onFailure { logLine("授权失败，请检查 Shizuku") }
         }
+        overview.label("联动模式只在本机判断 AirSIM 活动。Wi-Fi 断开 5 秒或 45 秒无活动会开热点。切换时 iPhone 可能短暂离线，请为常用 Wi-Fi 和热点开启自动加入。",13,muted)
         val standby=card()
         standby.label("锁屏待机",18,ink,true)
         battery=standby.label("",14,muted)
@@ -126,7 +229,7 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
             else launchSettings(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,appUri),
                 Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),details)
         }
-        standby.label("重启后请检查 Shizuku。首次启用前请设置热点密码，热点可能消耗移动流量。",13,muted)
+        standby.label("若使用 Shizuku，重启后请检查服务。首次启用前请设置热点密码，热点可能消耗移动流量。",13,muted)
         val history=card()
         history.label("最近记录",18,ink,true)
         logs=history.label("",13,muted)
@@ -142,6 +245,11 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
         super.onResume()
         refresh()
         if(enabled) startForegroundService(Intent(this,Monitor::class.java))
+        feed.post(tick)
+    }
+    override fun onPause(){
+        feed.removeCallbacks(tick)
+        super.onPause()
     }
     override fun onDestroy(){
         prefs.unregisterOnSharedPreferenceChangeListener(this)

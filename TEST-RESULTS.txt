@@ -1,0 +1,13 @@
+36 backend checks passed
+16 route evidence checks passed
+48 router return checks passed
+25000 simulated return windows passed (13715 verified, 11285 back to hotspot)
+69 AirSIM checks passed
+100000 simulated AirSIM events passed
+49 deterministic checks passed
+50000 simulated events passed
+Compiled APK rules and standalone Kotlin rules produced identical results.
+Verified same signing certificate as v1.3 (SHA-256 57d0f19a693ed8a2cb91c3894e23063fc6b7342c3525c35531dfb90cacf854fd).
+Verified Android 14 SDK metadata, APK alignment, signing, DEX classes, libsu asset and unchanged manifest permissions.
+No physical Android/iOS device or Binder service tested.
+dd7f2e3dc436fa93e884b565bcb0fbf057c8ee544115c95f583aa43cbc4f7425  HotspotLink-1.4-Android14.apk

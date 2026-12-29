@@ -9,11 +9,12 @@ android {
         applicationId = "liang.hotspot.link"
         minSdk = 34
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 5
+        versionName = "1.4"
     }
 }
 dependencies {
+    implementation("com.github.topjohnwu.libsu:service:6.0.0")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
 }
