@@ -1,3 +1,4 @@
+48 Fix1 package, event and handoff checks passed
 36 backend checks passed
 16 route evidence checks passed
 48 router return checks passed
@@ -7,7 +8,9 @@
 49 deterministic checks passed
 50000 simulated events passed
 Compiled APK rules and standalone Kotlin rules produced identical results.
-Verified same signing certificate as v1.3 (SHA-256 57d0f19a693ed8a2cb91c3894e23063fc6b7342c3525c35531dfb90cacf854fd).
+Verified same signing certificate as v1.4 (SHA-256 57d0f19a693ed8a2cb91c3894e23063fc6b7342c3525c35531dfb90cacf854fd).
 Verified Android 14 SDK metadata, APK alignment, signing, DEX classes, libsu asset and unchanged manifest permissions.
+Static comparison passed for Fix1 build 160 and HotspotLink. This does not exercise an Android device.
+Fix1 reference APK SHA-256 b0f29c25b98409a2683763fa6e4f15ca93e9a86b5551057d2d91a56a199f8f07
 No physical Android/iOS device or Binder service tested.
-dd7f2e3dc436fa93e884b565bcb0fbf057c8ee544115c95f583aa43cbc4f7425  HotspotLink-1.4-Android14.apk
+b8aecbae132ce599f3f6008b8d4d41f3ef48af69ad2a6c8c2909280825ef4e53  HotspotLink-1.5-Android14.apk

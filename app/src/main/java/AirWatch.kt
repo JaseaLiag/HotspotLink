@@ -14,7 +14,6 @@ const val EVENT_DESCRIPTOR="liang.hotspot.link.Event"
 const val BRIDGE_DESCRIPTOR="liang.hotspot.link.Bridge"
 const val DEVICE_BUSY="通话中，推迟关闭"
 const val OCCUPIED="设备连接或数量未知，取消关闭"
-const val FEED_MISSING="未找到 AirSIM Standalone"
 const val FEED_UNAVAILABLE="无法读取 AirSIM 活动"
 const val FEED_ON="正在监听 AirSIM"
 const val FEED_AP=1
@@ -23,10 +22,11 @@ const val FEED_STOP=3
 const val FEED_START=4
 const val FEED_ERROR=5
 const val FEED_ABSENT=6
+const val FEED_MISMATCH=7
 
 // The shell process sends only an event kind, hotspot state, aggregate count
 // and timestamp over a private callback. Never send log lines or device IDs.
-class AirWatch(private val shell:Context, private val sink:IBinder, private val appUid:Int) {
+class AirWatch(private val shell:Context, private val sink:IBinder, private val appUid:Int, private val mismatch:Boolean) {
     private val wifi=shell.getSystemService(Context.WIFI_SERVICE)!!
     @Volatile private var active=true
     @Volatile private var reader:java.lang.Process?=null
@@ -60,7 +60,7 @@ class AirWatch(private val shell:Context, private val sink:IBinder, private val 
         } catch(_:RemoteException) { close() } finally { data.recycle() }
     }
     private fun readSignals() {
-        if(appUid<10000) { emit(FEED_ABSENT); return }
+        if(appUid<10000) { emit(if(mismatch) FEED_MISMATCH else FEED_ABSENT); return }
         // -T 1 attaches to live output. Ignore the one possible pre-attach entry.
         // The expression runs inside logcat before output reaches this reader.
         for (attempt in 0..3) {
@@ -68,7 +68,7 @@ class AirWatch(private val shell:Context, private val sink:IBinder, private val 
             val wallStart=System.currentTimeMillis()
             try {
                 val process=ProcessBuilder("/system/bin/logcat","-b","main","-v","threadtime",
-                    "-v","epoch","-T","1","--uid=$appUid","-e",AirMarker.FILTER,
+                    "-v","epoch","-T","1","--uid=$appUid","-e",AirMarker.LOG_FILTER,
                     "AirSIMBridge:I","*:S").redirectErrorStream(true).start()
                 reader=process
                 if(!active){ process.destroy();return }
@@ -189,13 +189,14 @@ class AirWatch(private val shell:Context, private val sink:IBinder, private val 
     }
 }
 
-fun IBinder.watchLink(callback:IBinder, airUid:Int) {
+fun IBinder.watchLink(callback:IBinder, target:AirTarget?) {
     val input=Parcel.obtain()
     val output=Parcel.obtain()
     try {
         input.writeInterfaceToken(BRIDGE_DESCRIPTOR)
         input.writeStrongBinder(callback)
-        input.writeInt(airUid)
+        input.writeInt(target?.uid ?: -1)
+        input.writeInt(target?.variant?.wire ?: 0)
         check(transact(WATCH,input,output,0))
         output.readException()
         check(output.readString()=="ok")
