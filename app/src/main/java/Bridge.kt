@@ -28,11 +28,12 @@ class Bridge(private val context: Context) : Binder() {
             if(code==WATCH) {
                 val sink=requireNotNull(data.readStrongBinder())
                 val expected=data.readInt()
-                val actual=runCatching {
-                    shell.packageManager.getApplicationInfo(AIRSIM_PACKAGE,0).uid
-                }.getOrDefault(-1)
+                val codeId=data.readInt()
+                val source=AirVariant.fromWire(codeId)?.let { shell.airTarget(it) }
+                val verified=source?.matches(codeId,expected)==true
+                val uid=if(verified) expected else -1
                 watch?.close()
-                watch=AirWatch(shell,sink,if(actual==expected) actual else -1).also { it.start() }
+                watch=AirWatch(shell,sink,uid,codeId!=0 && !verified).also { it.start() }
                 "ok"
             } else applyHotspot(code == 1, code == GUARDED_OFF || code == TRIAL_OFF, code == TRIAL_OFF)
         }

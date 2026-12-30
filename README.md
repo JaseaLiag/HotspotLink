@@ -6,24 +6,27 @@ Android 14 上根据 Wi-Fi 和热点状态自动切换个人热点。安装在�
 
 | 版本 | 适用场景 | 控制方式 |
 | --- | --- | --- |
-| [1.4](https://github.com/JaseaLiag/HotspotLink/releases/tag/v1.4) | 普通自动切换或 iPhone 独用热点与 AirSIM 联动 | 默认优先 Root，失败尝试已授权的 Shizuku。可手动固定 |
+| [1.5 测试版](docs/guide-1.5.md) | AirSIM 0.9.12-vowlanfix.1 或官方版，可指定监听来源 | 默认优先 Root，失败尝试已授权的 Shizuku。可手动固定 |
+| [1.4](https://github.com/JaseaLiag/HotspotLink/releases/tag/v1.4) | 普通自动切换或 iPhone 独用热点与官方版 AirSIM 联动 | 默认优先 Root，失败尝试已授权的 Shizuku。可手动固定 |
 | [1.1](https://github.com/JaseaLiag/HotspotLink/releases/tag/v1.1) | 按安卓 Wi-Fi 连接状态切换 | 仅 Shizuku |
 
-两个版本使用相同包名和签名。1.4 可从 1.1 升级，不建议降级。安装时从 Releases 选择对应的 Android14 APK。只向信任的软件授予 Root 或 Shizuku 权限。
+各版本使用相同包名和签名。升级前暂停自动切换，再安装对应版本的 Android14 APK。无需卸载旧版或重新配对 AirSIM。只向信任的软件授予 Root 或 Shizuku 权限。
 
-## 使用 1.4
+## 使用 1.5
 
 1. 给安卓个人热点设置密码。在 iPhone 上保存路由器和热点并开启自动加入。请先暂停其他自动控制热点的工具。
 2. 在安卓上安装「热点联动」。新安装默认普通模式，Wi-Fi 断开 5 秒开热点，重新连接即关。
-3. 使用 Android AirSIM Standalone 时，可勾选「AirSIM 联动」。如果热点只供一台 iPhone 使用，再勾选「优先外部 Wi-Fi」。启用自动切换后检查实际运行方式和活动记录。
-4. 联动模式下，Wi-Fi 断开或检测到 VoWLAN 服务停止满 5 秒，或连续 45 秒没有匹配活动，请求开热点。尝试回到路由器时，安卓验证外部网络稳定、仅有一台热点设备且近期存在活动后，可暂关热点。若未观察到恢复，将请求重开。
+3. 勾选「AirSIM 联动」，选择「自动」「修补版」或「官方版」。自动模式优先选择已启用的修补版。两版共存时可指定与 iPhone 配对的版本。如果热点只供一台 iPhone 使用，可勾选「优先外部 Wi-Fi」。
+4. 启用自动切换，查看首页显示的来源和版本号。在 iPhone 上打开 AirSIM 并使用 VoWLAN，确认「最近一次 VoWLAN 活动」刷新。仅显示版本号无法确认收到活动。
+5. 联动模式下，Wi-Fi 断开或检测到 VoWLAN 服务停止满 5 秒，或正常监听时连续 45 秒没有匹配活动，请求开热点。已连接 Wi-Fi 时，找不到目标应用或读取出错会保持热点现状，试切中的恢复逻辑仍有效。系统若静默过滤日志，仍可能触发 45 秒规则。
 
-试切会短暂断网，系统操作可能延迟，热点可能消耗移动流量。iPhone 由 iOS 自行选网。设备数不能确定连接的是哪台手机，AirSIM 活动也无法证明 iPhone 已联网。请避开通话和重要下载。
+尝试回到路由器时，安卓验证外部网络稳定、仅有一台热点设备且近期存在活动后，可暂关热点。若未观察到恢复，将请求重开。试切会短暂断网，系统操作可能延迟，热点可能消耗移动流量。iPhone 由 iOS 自行选网。设备数不能确定连接的是哪台手机，AirSIM 活动也无法证明 iPhone 已联网。请避开通话和重要下载。
 
 ## 构建及验证
 
-- [1.4 设置、试切限制和测试方法](docs/guide-1.4.md)
+- [1.5 设置、试切限制和测试方法](docs/guide-1.5.md)
+- [1.5 本地验证记录与 APK 校验值](TEST-RESULTS.txt)
+- [1.4 设置和测试方法](docs/guide-1.4.md)
 - [1.1 基础版说明](docs/guide-1.1.md)
-- [1.4 本地验证记录](TEST-RESULTS.txt)
 
-测试版。已检查签名和规则，尚未完成 Android、iPhone 两端真机验收。请在仓库根目录用 Android Studio 打开项目。签名私钥不随源码提供。
+测试版。已检查签名、规则和 Fix1 Build 160 的事件格式，尚未完成 Android、iPhone 两端真机验收。请在仓库根目录用 Android Studio 打开项目。签名私钥不随源码提供。

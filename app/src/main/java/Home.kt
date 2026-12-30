@@ -20,6 +20,9 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
     private lateinit var prefer:CheckBox
     private val options=linkedMapOf<RunMode,RadioButton>()
     private lateinit var help:TextView
+    private lateinit var sources:LinearLayout
+    private lateinit var sourceHelp:TextView
+    private val airButtons=linkedMapOf<AirChoice,RadioButton>()
     private lateinit var rule:TextView
     private lateinit var feed:TextView
     private val tick=object:Runnable {
@@ -33,7 +36,7 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
         feed.visibility=View.VISIBLE
         val elapsed=AirRun.lastSignal?.let {
             "最近一次 VoWLAN 活动 · ${(android.os.SystemClock.elapsedRealtime()-it)/1000} 秒前"
-        } ?: "尚未检测到 Wi-Fi 下的 VoWLAN 活动"
+        } ?: "尚未检测到 VoWLAN 活动"
         feed.text=when {
             !enabled->"启用自动切换后，这里会显示 VoWLAN 活动和热点设备数。"
             !Monitor.controlReady->"连接后开始监测 AirSIM 活动。"
@@ -65,6 +68,18 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
         mode.isEnabled=!enabled
         mode.isChecked=airMode
         mode.text=if(enabled) "AirSIM 联动（暂停后可修改）" else "AirSIM 联动"
+        sources.visibility=if(airMode) View.VISIBLE else View.GONE
+        if(airMode) {
+            airButtons.forEach { (key,button)->
+                button.isEnabled=!enabled
+                button.isChecked=key==airChoice
+            }
+            if(!enabled) {
+                val next=selectedAirTarget()
+                sourceHelp.text=(next?.let { "已识别 "+it.title } ?: airChoice.missing())+
+                    if(airChoice==AirChoice.AUTO) "。两版共存时优先修补版。" else "。只监听所选版本。"
+            } else sourceHelp.text="暂停后可修改来源。活动记录可来自热点或路由器。"
+        }
         prefer.visibility=if(airMode) View.VISIBLE else View.GONE
         prefer.isEnabled=!enabled
         prefer.isChecked=preferRouter
@@ -139,7 +154,7 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
             setOnClickListener { action() }
             this@button.addView(this, LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(8) })
         }
-        box.label("热点联动   /   1.4",15,teal,true)
+        box.label("热点联动   /   1.5",15,teal,true)
         val overview=card()
         status=overview.label("",24,ink,true)
         state=overview.label("",14,teal)
@@ -184,6 +199,35 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
             }
             overview.addView(this)
         }
+        sources=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL
+            overview.addView(this)
+        }
+        sources.label("AirSIM 来源",15,ink,true)
+        val sourceGroup=RadioGroup(this).apply {
+            orientation=modes.orientation
+            sources.addView(this)
+        }
+        for(choice in AirChoice.values()) {
+            val option=RadioButton(this).apply {
+                id=View.generateViewId()
+                isSaveEnabled=false
+                text=choice.label
+                minHeight=dp(48)
+                textSize=14f
+                setTextColor(ink)
+                setPadding(0,0,dp(4),0)
+                isChecked=choice==airChoice
+            }
+            airButtons[choice]=option
+            sourceGroup.addView(option)
+        }
+        sourceGroup.setOnCheckedChangeListener { _,id->
+            val choice=airButtons.entries.firstOrNull { it.value.id==id }?.key
+            if(!enabled && choice!=null && choice!=airChoice)
+                prefs.edit().putString("airChoice",choice.name).apply()
+        }
+        sourceHelp=sources.label("",13,muted)
         prefer=CheckBox(this).apply {
             text="优先外部 Wi-Fi"
             isChecked=preferRouter
@@ -219,7 +263,7 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
                 if(launch!=null) startActivity(launch) else logLine("请先安装并启动 Shizuku")
             } else runCatching { Shizuku.requestPermission(7) }.onFailure { logLine("授权失败，请检查 Shizuku") }
         }
-        overview.label("联动模式只在本机判断 AirSIM 活动。Wi-Fi 断开 5 秒或 45 秒无活动会开热点。切换时 iPhone 可能短暂离线，请为常用 Wi-Fi 和热点开启自动加入。",13,muted)
+        overview.label("联动模式只在本机判断 AirSIM 活动。Wi-Fi 断开 5 秒或监听期间 45 秒无活动会开热点。切换时 iPhone 可能短暂离线，请为常用 Wi-Fi 和热点开启自动加入。",13,muted)
         val standby=card()
         standby.label("锁屏待机",18,ink,true)
         battery=standby.label("",14,muted)

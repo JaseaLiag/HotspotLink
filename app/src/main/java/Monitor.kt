@@ -85,7 +85,7 @@ class Monitor:Service() {
     private var busy = false
     @Volatile private var closed = false
     private val args by lazy { Shizuku.UserServiceArgs(ComponentName(this,Bridge::class.java))
-        .processNameSuffix("control").daemon(false).version(5) }
+        .processNameSuffix("control").daemon(false).version(6) }
     private val cm by lazy { getSystemService(ConnectivityManager::class.java)!! }
     private val lock by lazy { power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"HotspotLink:switch")
         .apply { setReferenceCounted(false) } }
@@ -101,6 +101,14 @@ class Monitor:Service() {
             if(closed || !enabled) return
             observe(wifi())
             if(plan.pending) evaluate()
+        }
+    }
+    private val airPackages=object:BroadcastReceiver() {
+        override fun onReceive(c:Context,i:Intent) {
+            if(closed || !enabled || !AirVariant.known(i.data?.schemeSpecificPart)) return
+            if(i.action==Intent.ACTION_PACKAGE_REMOVED && i.getBooleanExtra(Intent.EXTRA_REPLACING,false)) return
+            air?.packagesChanged(i.action==Intent.ACTION_PACKAGE_ADDED &&
+                i.data?.schemeSpecificPart==selectedAirTarget()?.variant?.id)
         }
     }
     private val ready = Shizuku.OnBinderReceivedListener { h.post {
@@ -137,7 +145,15 @@ class Monitor:Service() {
         super.onCreate()
         getSystemService(NotificationManager::class.java)!!.createNotificationChannel(
             NotificationChannel("link","自动切换",NotificationManager.IMPORTANCE_LOW))
-        if(airMode) air=AirRun(this,::show,::lostControl,::fallback)
+        if(airMode) {
+            air=AirRun(this,::show,::lostControl,::fallback)
+            registerReceiver(airPackages, IntentFilter().apply {
+                addAction(Intent.ACTION_PACKAGE_ADDED)
+                addAction(Intent.ACTION_PACKAGE_REMOVED)
+                addAction(Intent.ACTION_PACKAGE_CHANGED)
+                addDataScheme("package")
+            },RECEIVER_NOT_EXPORTED)
+        }
         show("正在检测 Wi-Fi")
         cm.registerNetworkCallback(NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(),cb,h)
@@ -154,6 +170,7 @@ class Monitor:Service() {
         observe(wifi())
         if(bridge!=null && (!authorized() || bridge?.isBinderAlive!=true)) lostControl()
         else if(connection==null) connect()
+        else air?.packagesChanged()
         return START_STICKY
     }
     private fun available():Backend? {
@@ -351,6 +368,7 @@ class Monitor:Service() {
     override fun onDestroy() {
         closed=true
         running=false
+        if(air!=null) unregisterReceiver(airPackages)
         air?.close()
         air=null
         h.removeCallbacksAndMessages(null)

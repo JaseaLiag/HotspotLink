@@ -63,7 +63,20 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
             }
         }.start()
     }
-    private var session=0
+    @Volatile private var session=0
+    private var listeningTo:AirTarget?=null
+    private val requests=java.util.concurrent.Executors.newSingleThreadExecutor()
+    // Refresh after an AirSIM install, replacement or disable event. Rebinding
+    // invalidates callbacks from the previous UID and all prior stability samples.
+    fun packagesChanged(force:Boolean=false) {
+        val b=bridge ?: return
+        if(!active()) return
+        val target=ctx.selectedAirTarget()
+        if(force || target!=listeningTo) {
+            detach()
+            attach(b)
+        }
+    }
     private var lastMessage=""
     private var network:Set<Long>?=null
     private var validated:Set<Long> = emptySet()
@@ -108,10 +121,14 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
         bridge=b
         val id=++session
         attempts.reset()
-        feed="连接 AirSIM 监测"
+        val target=ctx.selectedAirTarget()
+        listeningTo=target
+        val title=target?.title.orEmpty()
+        feed=if(target!=null) "连接 AirSIM · $title" else ctx.airChoice.missing()
+        ctx.logLine(feed)
         val sink=object:Binder() {
             override fun onTransact(code:Int,data:Parcel,reply:Parcel?,flags:Int):Boolean {
-                if(code !in FEED_AP..FEED_ABSENT) return super.onTransact(code,data,reply,flags)
+                if(code !in FEED_AP..FEED_MISMATCH) return super.onTransact(code,data,reply,flags)
                 data.enforceInterface(EVENT_DESCRIPTOR)
                 val state=data.readInt()
                 val count=data.readInt()
@@ -138,14 +155,15 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
                         }
                         else -> {
                             evidenceId++
-                            if(code==FEED_ERROR && fallback()) return@post
-                            policy.source(code==FEED_START,now())
+                            if((code==FEED_ERROR || code==FEED_MISMATCH) && fallback()) return@post
+                            policy.source(code==FEED_START,t)
                             feed=when(code) {
-                                FEED_START->FEED_ON
-                                FEED_ABSENT->FEED_MISSING
+                                FEED_START->"$FEED_ON · $title"
+                                FEED_ABSENT->ctx.airChoice.missing()
+                                FEED_MISMATCH->"AirSIM 身份核对失败，请暂停后重新启用"
                                 else->FEED_UNAVAILABLE
                             }
-                            if(code!=FEED_START) note("$feed，按失联保护")
+                            if(code!=FEED_START) ctx.logLine(feed)
                         }
                     }
                     evaluate()
@@ -153,18 +171,19 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
                 return true
             }
         }
-        Thread {
-            val uid=runCatching { ctx.packageManager.getApplicationInfo(AIRSIM_PACKAGE,0).uid }.getOrDefault(-1)
-            runCatching { if(active() && bridge===b) b.watchLink(sink,uid) }.onFailure {
+        requests.execute {
+            runCatching {
+                if(active() && session==id && bridge===b) b.watchLink(sink,target)
+            }.onFailure {
                 h.post { if(active() && session==id) {
                     if(fallback()) return@post
                     feed=FEED_UNAVAILABLE
                     policy.source(false,now())
-                    note("$feed，按失联保护")
+                    ctx.logLine(feed)
                     evaluate()
                 } }
             }
-        }.start()
+        }
         checkNetwork()
     }
     fun detach() {
@@ -172,6 +191,8 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
         evidenceId++
         revision++
         bridge=null
+        listeningTo=null
+        lastSignal=null
         policy.hotspot(UNKNOWN,UNKNOWN,now())
         policy.source(false,now())
         feed="等待控制服务"
@@ -183,6 +204,7 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
     private fun release(){ if(lock.isHeld) lock.release() }
     fun close() {
         current=false
+        requests.shutdownNow()
         detach()
         info=""
         lastSignal=null
@@ -217,7 +239,7 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
             probeGoal=decision.probe
             revision++
         }
-        lastSignal=policy.last
+        lastSignal=policy.lastSeen
         val apText=when(policy.ap) {
             ON->if(policy.clients<0) "热点开启 · 设备数未知" else "热点开启 · ${policy.clients} 台设备"
             OFF->"热点已关"

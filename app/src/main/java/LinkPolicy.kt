@@ -1,6 +1,5 @@
 package liang.hotspot.link
 
-const val AIRSIM_PACKAGE="com.airsim.phonecontrol.standalone"
 const val LOST_MS=45_000L
 private const val MAX_GAP=25_000L
 private const val STABLE_MS=30_000L
@@ -13,15 +12,20 @@ const val UNKNOWN=-1
 enum class Signal { TRAFFIC, STOP }
 object AirMarker {
     const val FILTER = "^(vowlan_control_forwarded method=GET path=/(v1/health|api/(events|calls/events|calls/status|status|health))|vowlan_service_destroyed)$"
+    // Match a narrow prefix in logcat, then enforce the ENTIRE event locally.
+    // This tolerates record terminators and tag padding across logcat builds.
+    val LOG_FILTER=FILTER.removeSuffix("$")
     private val valid=Regex(FILTER)
+    private val header=Regex("""^([0-9]+[.][0-9]+)\s+[0-9]+\s+[0-9]+\s+I\s+AirSIMBridge\s*:\s*(.+)$""")
     fun parse(line:String, started:Long, wallNow:Long):Signal? {
         if(line.length>320) return null
         val s=line.trim()
-        val timestamp=s.substringBefore(' ').toDoubleOrNull() ?: return null
+        val fields=header.matchEntire(s) ?: return null
+        val timestamp=fields.groupValues[1].toDoubleOrNull() ?: return null
         if(!timestamp.isFinite()) return null
         val ms=(timestamp*1000.0+0.5).toLong()
         if(ms<started || wallNow-ms !in -500L..3_000L) return null
-        val msg=s.substringAfter("AirSIMBridge:", "").trim()
+        val msg=fields.groupValues[2]
         if(!valid.matches(msg)) return null
         return if(msg=="vowlan_service_destroyed") Signal.STOP else Signal.TRAFFIC
     }
@@ -36,7 +40,10 @@ class LinkPolicy(val trial:RouterTrial?=null) {
     var ap=UNKNOWN; private set
     var clients=UNKNOWN; private set
     var watching=false; private set
+    // Observed on either path. Only last can ever affect the router policy.
+    var lastSeen:Long?=null; private set
     var last:Long?=null; private set
+    private var sourceAt=0L
     var samples=0; private set
     private var first:Long?=null
     private var sampledAt=0L
@@ -54,12 +61,18 @@ class LinkPolicy(val trial:RouterTrial?=null) {
         trial?.routeChanged()
         networkAt=t
         wifi=up; flight=flightMode
-        last=null; stopAt=null
+        lastSeen=null; last=null; stopAt=null
         clearSeries(t)
         return true
     }
     fun source(ok:Boolean,t:Long) {
         if(!ok) trial?.feedLost() else trial?.resetObservation()
+        if(!ok || !watching) {
+            lastSeen=null
+            last=null
+            stopAt=null
+            sourceAt=t
+        }
         watching=ok
         clearSeries(t)
     }
@@ -72,8 +85,11 @@ class LinkPolicy(val trial:RouterTrial?=null) {
         ap=state; clients=count
     }
     fun traffic(t:Long) {
-        if(!watching || wifi!=true || flight || t<networkAt || t<(last ?: 0)) return
+        if(!watching || flight || wifi==null || t<networkAt || t<sourceAt ||
+            t<(lastSeen ?: 0L) || t<(stopAt ?: 0L)) return
+        if(wifi==false) { lastSeen=t;return }
         if(trial?.testing==true && (ap!=OFF || !trial.peer(t))) return
+        lastSeen=t
         val previous=last
         last=t
         stopAt=null
@@ -88,12 +104,13 @@ class LinkPolicy(val trial:RouterTrial?=null) {
         }
     }
     fun stopped(t:Long) {
-        if(t<networkAt || t<(last ?: 0)) return
+        if(!watching || t<networkAt || t<sourceAt || t<(lastSeen ?: 0L)) return
         trial?.feedLost()
-        last=null; stopAt=t
+        lastSeen=null; last=null; stopAt=t
         clearSeries(t)
     }
     fun startTrial(t:Long,confirmed:Boolean) {
+        lastSeen=null
         last=null
         stopAt=null
         clearSeries(t)
@@ -105,8 +122,9 @@ class LinkPolicy(val trial:RouterTrial?=null) {
     }
     private fun ordinary(t:Long):Choice {
         if(wifi==null || flight) return Choice(null,"飞行模式或网络未就绪")
+        if(wifi==true && !watching) return Choice(null,"监测未就绪，保持当前热点状态")
         val due = if(wifi==false) networkAt+5000L else
-            stopAt?.plus(5000L) ?: ((last ?: networkAt)+LOST_MS)
+            stopAt?.plus(5000L) ?: ((last ?: maxOf(networkAt,sourceAt))+LOST_MS)
         val openAt=maxOf(due,fallbackAt)
         if(t>=openAt) {
             val why=when {
@@ -129,7 +147,6 @@ class LinkPolicy(val trial:RouterTrial?=null) {
             return Choice(null,"保留热点，等待 VoWLAN 持续稳定")
         }
         return Choice(null, when {
-            !watching -> "VoWLAN 状态未知，等待失联计时"
             last==null -> "等待 VoWLAN 活动"
             else -> "检测到 VoWLAN 活动"
         },openAt)
