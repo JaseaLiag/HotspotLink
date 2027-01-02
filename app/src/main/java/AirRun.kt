@@ -1,6 +1,5 @@
 package liang.hotspot.link
 
-import android.app.AlarmManager
 import android.content.Context
 import android.os.*
 import android.provider.Settings
@@ -35,7 +34,6 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
     }
     private val attempts=Attempts()
     private val h=Handler(Looper.getMainLooper())
-    private val alarms=ctx.getSystemService(AlarmManager::class.java)!!
     private val lock=ctx.power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"HotspotLink:Air")
         .apply { setReferenceCounted(false) }
     private var feed="等待控制服务"
@@ -86,9 +84,10 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
     @Volatile private var goal:Boolean?=null
     @Volatile private var revision=0L
     private var probeGoal=false
-    private val timer=Runnable { checkNetwork() }
-    private val alarm=AlarmManager.OnAlarmListener { checkNetwork() }
-    private var scheduled=0L
+    private val timer=WakeTimer(ctx,WakeTimer.SWITCH) { checkNetwork() }
+    // A cached ON value may predate a missed SoftAP callback. Verify once in
+    // the control process when the five-second wait actually expires.
+    private var verifyAfterDrop=false
     private fun now()=SystemClock.elapsedRealtime()
     private fun airplane()=Settings.Global.getInt(ctx.contentResolver,Settings.Global.AIRPLANE_MODE_ON,0)!=0
     private fun active()=current && ctx.enabled && ctx.airMode
@@ -96,9 +95,8 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
         if(lastMessage!=s) { lastMessage=s; report(s) }
     }
     fun networkSignature()=network
-    fun checkNetwork() {
+    fun checkNetwork(paths:WifiPaths=ctx.wifiPaths()) {
         if(!active()) return
-        val paths=ctx.wifiPaths()
         val ids=paths.ids
         val changed=network!=ids || (validated.isNotEmpty() && paths.usable && validated!=paths.validated)
         if(changed || validated!=paths.validated) evidenceId++
@@ -107,8 +105,8 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
         if(policy.network(ids.isNotEmpty(),airplane(),now(),changed)) {
             revision++
             attempts.reset()
-            if(!policy.flight && ids.isEmpty() && Monitor.authorized() && policy.ap!=ON)
-                lock.acquire(8000)
+            verifyAfterDrop=!policy.flight && ids.isEmpty()
+            if(verifyAfterDrop && bridge!=null) lock.acquire(8500L)
         }
         if(trial?.validation(paths.usable && !policy.flight)==true) {
             revision++
@@ -210,29 +208,14 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
         lastSignal=null
         h.removeCallbacksAndMessages(null)
     }
-    private fun cancel() {
-        h.removeCallbacks(timer)
-        if(scheduled!=0L) {
-            runCatching { alarms.cancel(alarm) }
-            scheduled=0L
-        }
-    }
-    // One replaceable deadline, never a periodic wake-up. Handler is a fallback.
-    private fun schedule(at:Long?) {
-        if(at==null || at==Long.MAX_VALUE) { cancel();return }
-        if(scheduled==at && at>now()) return
-        cancel()
-        scheduled=at
-        val delay=(at-now()).coerceAtLeast(1)
-        h.postDelayed(timer,delay)
-        if(delay>5000 || !lock.isHeld) runCatching {
-            alarms.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, "HotspotLink:VoWLAN",alarm,h)
-        }
-    }
+    private fun cancel() = timer.cancel()
+    private fun schedule(at:Long?) = timer.schedule(at)
     private fun evaluate() {
         if(!active()) return
         val at=now()
-        val decision=policy.choose(at)
+        val normal=policy.choose(at)
+        val decision=if(shouldVerifyDrop(verifyAfterDrop,policy,normal))
+            Choice(true,"断网满 5 秒，核对热点状态") else normal
         val desired=decision.request
         if(goal!=desired || probeGoal!=decision.probe) {
             goal=desired
@@ -293,7 +276,7 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
                 busy=false
                 release()
                 if(!active()) return@post
-                val success=result=="已确认" || result=="已符合规则"
+                val success=confirmed(result)
                 if(probe && (success || policy.ap==OFF || policy.ap==10 ||
                     result.startsWith("已请求") || result.startsWith("未确认") ||
                     result.startsWith("失败") || bridge!==b || !b.isBinderAlive)) {
@@ -306,6 +289,8 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
                 if(!b.isBinderAlive) { broken(); return@post }
                 if(controlFailure(result) && fallback()) return@post
                 if(success) {
+                    if(desired && policy.wifi==false && network==paths.ids && !policy.flight)
+                        verifyAfterDrop=false
                     val target=if(desired) ON else OFF
                     if(policy.ap!=target && (token==revision || policy.ap !in listOf(OFF,ON)))
                         policy.hotspot(target,UNKNOWN,now())
@@ -315,6 +300,11 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
                 } else if(result!="已取消") {
                     attempts.failed(now())
                     if(attempts.retryAt==Long.MAX_VALUE) note("切换多次失败，请检查权限并重新启用")
+                    else if(desired) {
+                        val wait=(attempts.retryAt-now()).coerceAtLeast(0)
+                        if(wait<=LOSS_MS) lock.acquire(8000L)
+                        note("热点未确认，${(wait+999)/1000} 秒后重试")
+                    }
                 }
                 checkNetwork()
             }

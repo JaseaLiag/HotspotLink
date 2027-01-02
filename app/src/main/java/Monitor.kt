@@ -3,6 +3,7 @@ package liang.hotspot.link
 import android.app.*
 import android.content.*
 import android.net.*
+import android.net.wifi.WifiManager
 import android.os.*
 import android.provider.Settings
 import rikka.shizuku.Shizuku
@@ -85,23 +86,79 @@ class Monitor:Service() {
     private var busy = false
     @Volatile private var closed = false
     private val args by lazy { Shizuku.UserServiceArgs(ComponentName(this,Bridge::class.java))
-        .processNameSuffix("control").daemon(false).version(6) }
+        .processNameSuffix("control").daemon(false).version(7) }
     private val cm by lazy { getSystemService(ConnectivityManager::class.java)!! }
     private val lock by lazy { power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"HotspotLink:switch")
         .apply { setReferenceCounted(false) } }
-    private val cb = object:ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(n:Network) { h.post { if(!closed) observe(wifi()) } }
-        override fun onCapabilitiesChanged(n:Network,c:NetworkCapabilities) {
-            if(air!=null) h.post { if(!closed) air?.checkNetwork() }
+    // Acquire before posting work, including when the framework still reports
+    // the old Wi-Fi path for a short time. Never keep the CPU awake all night.
+    private val hintLock by lazy { power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"HotspotLink:edge")
+        .apply { setReferenceCounted(false) } }
+    private var lastWifi:Boolean?=null
+    private val settle=Runnable { if(!closed && enabled) reconcile("断网复查") }
+    private fun hint(reason:String, loss:Boolean=false) {
+        if(closed || !enabled) return
+        if(loss && !hintLock.isHeld) hintLock.acquire(2500L)
+        h.post {
+            if(!closed && enabled) {
+                reconcile(reason)
+                if(loss && lastWifi==true) {
+                    h.removeCallbacks(settle)
+                    h.postDelayed(settle,850L)
+                }
+            }
         }
-        override fun onLost(n:Network) { h.post { if(!closed) observe(wifi()) } }
+    }
+    private val cb = object:ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(n:Network) { hint("网络接入") }
+        override fun onCapabilitiesChanged(n:Network,c:NetworkCapabilities) {
+            if(air!=null || lastWifi!=true) hint("网络状态")
+        }
+        override fun onLost(n:Network) { hint("断网回调",true) }
+    }
+    // Some devices report the cellular handover before the Wi-Fi callback.
+    // A default path (including VPN) never authorizes a switch by itself.
+    private var observingDefault=false
+    private val defaultCb=object:ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(n:Network) {
+            if(lastWifi==true) hint("默认网络变化",true)
+        }
+        override fun onLost(n:Network) {
+            if(lastWifi==true) hint("默认网络断开",true)
+        }
     }
     private val events = object:BroadcastReceiver(){
+        @Suppress("DEPRECATION")
         override fun onReceive(c:Context,i:Intent) {
             if(closed || !enabled) return
-            observe(wifi())
-            if(plan.pending) evaluate()
+            when(i.action) {
+                WifiManager.NETWORK_STATE_CHANGED_ACTION,WifiManager.WIFI_STATE_CHANGED_ACTION ->
+                    hint("Wi-Fi 广播",lastWifi==true)
+                Intent.ACTION_SCREEN_ON -> reconcile("亮屏复查")
+                Intent.ACTION_SCREEN_OFF -> reconcile("熄屏复查")
+                AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED -> reconcile("授权变化")
+                else -> reconcile("系统状态")
+            }
         }
+    }
+    private fun reconcile(source:String) {
+        if(closed || !enabled) return
+        val paths=wifiPaths()
+        val up=paths.ids.isNotEmpty()
+        if(lastWifi!=up) {
+            lastWifi=up
+            if(!up && !airplane()) {
+                // Cover the 5 s interval even if control must be reconnected.
+                hintLock.acquire(8500L)
+                logLine("$source · 发现 Wi-Fi 断开，等待 5 秒")
+            } else if(up && hintLock.isHeld) hintLock.release()
+        }
+        if(needsAudit(auditEnabled,power.isInteractive,up,airplane())) {
+            if(!audit.pending) audit.schedule(now()+AUDIT_MS)
+        } else audit.cancel()
+        if(bridge?.isBinderAlive==false) lostControl()
+        observe(up,paths)
+        if(air==null && plan.pending) evaluate()
     }
     private val airPackages=object:BroadcastReceiver() {
         override fun onReceive(c:Context,i:Intent) {
@@ -120,10 +177,15 @@ class Monitor:Service() {
     private val dead = Shizuku.OnBinderDeadListener { h.post {
         if(!closed && connecting==Backend.SHIZUKU && !Shizuku.pingBinder()) lostControl()
     } }
-    private val timer = Runnable { evaluate() }
-    private val reconnect = Runnable { connect() }
-    private val timeout = Runnable {
-        if(!closed && bridge==null && connection!=null) lostControl()
+    private val startRetry=StartRetry()
+    private val timer:WakeTimer by lazy { WakeTimer(this,WakeTimer.SWITCH,::evaluate) }
+    private val audit:WakeTimer by lazy { WakeTimer(this,WakeTimer.AUDIT) { reconcile("锁屏补检") } }
+    private val controlTimer:WakeTimer by lazy {
+        WakeTimer(this,WakeTimer.CONNECT) {
+            if(!closed && enabled && bridge==null) {
+                if(connection==null) connect() else lostControl()
+            }
+        }
     }
     private fun airplane() = Settings.Global.getInt(contentResolver,Settings.Global.AIRPLANE_MODE_ON,0)!=0
     private fun now() = SystemClock.elapsedRealtime()
@@ -157,9 +219,14 @@ class Monitor:Service() {
         show("正在检测 Wi-Fi")
         cm.registerNetworkCallback(NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build(),cb,h)
+        observingDefault=runCatching { cm.registerDefaultNetworkCallback(defaultCb,h) }.isSuccess
         registerReceiver(events,IntentFilter(Intent.ACTION_AIRPLANE_MODE_CHANGED).apply {
             addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION)
+            addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
+            addAction(AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED)
         },RECEIVER_NOT_EXPORTED)
         Shizuku.addBinderReceivedListener(ready)
         Shizuku.addBinderDeadListener(dead)
@@ -167,7 +234,9 @@ class Monitor:Service() {
     override fun onStartCommand(i:Intent?,flags:Int,id:Int):Int {
         if(!enabled) { stopSelf(); return START_NOT_STICKY }
         retry.reset()
-        observe(wifi())
+        if(lastWifi==null) logLine("锁屏计时 · "+(if(preciseWake) "精确" else "普通")+
+            (if(power.isIgnoringBatteryOptimizations(packageName)) " · 电池已豁免" else " · 电池未豁免"))
+        reconcile("启动检查")
         if(bridge!=null && (!authorized() || bridge?.isBinderAlive!=true)) lostControl()
         else if(connection==null) connect()
         else air?.packagesChanged()
@@ -183,7 +252,7 @@ class Monitor:Service() {
     }
     private fun connect() {
         if(closed || !enabled || connection!=null) return
-        h.removeCallbacks(reconnect)
+        controlTimer.cancel()
         val kind=available() ?: return status(selection.waiting())
         val current=object:ServiceConnection {
             override fun onServiceConnected(name:ComponentName,b:IBinder) {
@@ -199,7 +268,7 @@ class Monitor:Service() {
                         if(!b.isBinderAlive || !selection.accepts(kind,remote) ||
                             (kind==Backend.SHIZUKU && !granted())) { lostControl(); return@post }
                         if(bridge===b) return@post
-                        h.removeCallbacks(timeout)
+                        controlTimer.cancel()
                         bridge=b
                         uid=remote
                         actual=kind
@@ -227,7 +296,7 @@ class Monitor:Service() {
         connection=current
         if(kind==Backend.ROOT) {
             status("正在申请 Root")
-            h.postDelayed(timeout,25000L)
+            controlTimer.schedule(now()+25000L)
             RootShell.acquire { ok ->
                 h.post {
                     if(closed || connection!==current || !enabled) return@post
@@ -239,14 +308,13 @@ class Monitor:Service() {
             }
         } else {
             status(if(selection.mode==RunMode.AUTO) "Root 不可用，正在连接 Shizuku" else "正在连接 Shizuku")
-            h.postDelayed(timeout,10000L)
+            controlTimer.schedule(now()+10000L)
             runCatching { Shizuku.bindUserService(args,current) }.onFailure { lostControl() }
         }
     }
     private fun detach() {
         air?.detach()
-        h.removeCallbacks(timeout)
-        h.removeCallbacks(reconnect)
+        controlTimer.cancel()
         val old=connection
         val kind=connecting
         connection=null
@@ -282,7 +350,7 @@ class Monitor:Service() {
             // there's no authorized backup. Never loop on a denied su request.
             if(wasBound && (selection.mode==RunMode.ROOT || !granted())) {
                 status("Root 连接断开，正在重连")
-                h.postDelayed(reconnect,1500L)
+                controlTimer.schedule(now()+1500L)
                 return
             }
             selection.rejectRoot()
@@ -294,23 +362,24 @@ class Monitor:Service() {
         if(wait==null) status("控制服务未响应，请检查 Shizuku")
         else {
             status("Shizuku 断开，正在重连")
-            h.postDelayed(reconnect,wait)
+            controlTimer.schedule(now()+wait)
         }
     }
     private fun release() { if(lock.isHeld) lock.release() }
-    private fun observe(connected:Boolean) {
+    private fun observe(connected:Boolean,paths:WifiPaths?=null) {
         if(closed || !enabled) return
         air?.let {
             val before=it.networkSignature()
-            it.checkNetwork()
-            if(connection==null && before!=it.networkSignature() && available()!=null && !h.hasCallbacks(reconnect)) {
+            it.checkNetwork(paths ?: wifiPaths())
+            if(connection==null && before!=it.networkSignature() && available()!=null && !controlTimer.pending) {
                 retry.reset()
                 connect()
             }
             return
         }
         if(!plan.observe(connected,airplane(),now())) return
-        h.removeCallbacks(timer)
+        startRetry.reset()
+        timer.cancel()
         if(plan.blocked) {
             if(!busy) release()
             show("飞行模式，暂不开热点")
@@ -318,21 +387,23 @@ class Monitor:Service() {
         }
         if(authorized() || available()!=null) {
             lock.acquire(8000L)
-            if(connection==null && !h.hasCallbacks(reconnect)) {
+            if(connection==null && !controlTimer.pending) {
                 retry.reset()
                 connect()
             }
         }
         show(if(connected) "Wi-Fi 已连接" else "Wi-Fi 断开，等待 5 秒")
-        h.post(timer)
+        timer.schedule(now())
     }
     private fun evaluate() {
         if(closed || !enabled || air!=null || airMode || !plan.pending) return
         val connected=wifi()
         if(plan.connected!=connected || plan.airplane!=airplane()) { observe(connected); return }
-        val wait=plan.delay(now()) ?: return
-        h.removeCallbacks(timer)
-        if(wait>0) { h.postDelayed(timer,wait); return }
+        val at=now()
+        val wait=plan.delay(at) ?: return
+        val due=maxOf(at+wait,startRetry.at ?: 0L)
+        if(due>at) { timer.schedule(due); return }
+        timer.cancel()
         if(busy) return
         val b=bridge
         if(b==null || !authorized() || !b.isBinderAlive) {
@@ -359,6 +430,14 @@ class Monitor:Service() {
                 if(bridge===b) show("$action · $status")
                 if(bridge===b && !b.isBinderAlive) lostControl()
                 else if(bridge===b && controlFailure(status)) fallback()
+                if(bridge===b && !connected) {
+                    val next=startRetry.finish(plan,token,status,now())
+                    if(next!=null) {
+                        show("热点未确认，${(next-now()+999)/1000} 秒后重试")
+                        if(next-now()<=5000L) lock.acquire(8000L)
+                    } else if(plan.generation==token && !confirmed(status) && status!="已取消")
+                        show("开启热点未成功，请检查授权与系统热点设置")
+                }
                 observe(wifi())
                 if(plan.pending) evaluate() else release()
             }
@@ -369,9 +448,14 @@ class Monitor:Service() {
         closed=true
         running=false
         if(air!=null) unregisterReceiver(airPackages)
+        audit.cancel()
+        timer.cancel()
+        controlTimer.cancel()
+        if(hintLock.isHeld) hintLock.release()
         air?.close()
         air=null
         h.removeCallbacksAndMessages(null)
+        if(observingDefault) runCatching { cm.unregisterNetworkCallback(defaultCb) }
         cm.unregisterNetworkCallback(cb)
         unregisterReceiver(events)
         Shizuku.removeBinderReceivedListener(ready)

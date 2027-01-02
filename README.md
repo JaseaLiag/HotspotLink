@@ -6,13 +6,20 @@ Android 14 上根据 Wi-Fi 和热点状态自动切换个人热点。安装在�
 
 | 版本 | 适用场景 | 控制方式 |
 | --- | --- | --- |
-| [1.5 测试版](docs/guide-1.5.md) | AirSIM 0.9.12-vowlanfix.1 或官方版，可指定监听来源 | 默认优先 Root，失败尝试已授权的 Shizuku。可手动固定 |
+| [1.6 锁屏测试版](docs/guide-1.6.md) | 离开 Wi-Fi 后，常常到亮屏才开热点。保留 Fix1 支持 | Root 优先，支持 Shizuku |
+| [1.5 测试版](https://github.com/JaseaLiag/HotspotLink/releases/tag/v1.5) | AirSIM 0.9.12-vowlanfix.1 或官方版，可指定监听来源 | 默认优先 Root，失败尝试已授权的 Shizuku。可手动固定 |
 | [1.4](https://github.com/JaseaLiag/HotspotLink/releases/tag/v1.4) | 普通自动切换或 iPhone 独用热点与官方版 AirSIM 联动 | 默认优先 Root，失败尝试已授权的 Shizuku。可手动固定 |
 | [1.1](https://github.com/JaseaLiag/HotspotLink/releases/tag/v1.1) | 按安卓 Wi-Fi 连接状态切换 | 仅 Shizuku |
 
 各版本使用相同包名和签名。升级前暂停自动切换，再安装对应版本的 Android14 APK。无需卸载旧版或重新配对 AirSIM。只向信任的软件授予 Root 或 Shizuku 权限。
 
-## 使用 1.5
+## 1.6 锁屏设置
+
+暂停旧版，覆盖安装 1.6。在「锁屏待机」检查「允许锁屏运行」和「精确唤醒可用」。未开启时可点「允许精确唤醒」申请「闹钟和提醒」特殊访问。若系统常延迟发送断网通知，再打开「锁屏漏报补检」，熄屏连接 Wi-Fi 时约每 5 分钟补查一次，可能增加耗电。
+
+检测到 Wi-Fi 断开后仍等 5 秒。应用计时和系统唤醒共用一个任务，回连会取消。未确认开启时最多重试两次。系统深度待机、冻结后台或控制服务中断仍可能带来延迟。参见[锁屏验证和记录说明](docs/guide-1.6.md)。
+
+## 使用 1.6
 
 1. 给安卓个人热点设置密码。在 iPhone 上保存路由器和热点并开启自动加入。请先暂停其他自动控制热点的工具。
 2. 在安卓上安装「热点联动」。新安装默认普通模式，Wi-Fi 断开 5 秒开热点，重新连接即关。
@@ -25,7 +32,7 @@ Android 14 上根据 Wi-Fi 和热点状态自动切换个人热点。安装在�
 ## 构建及验证
 
 - [1.5 设置、试切限制和测试方法](docs/guide-1.5.md)
-- [1.5 本地验证记录与 APK 校验值](TEST-RESULTS.txt)
+- [1.6 本地验证记录与 APK 校验值](TEST-RESULTS.txt)
 - [1.4 设置和测试方法](docs/guide-1.4.md)
 - [1.1 基础版说明](docs/guide-1.1.md)
 

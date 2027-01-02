@@ -123,7 +123,7 @@ class LinkPolicy(val trial:RouterTrial?=null) {
     private fun ordinary(t:Long):Choice {
         if(wifi==null || flight) return Choice(null,"飞行模式或网络未就绪")
         if(wifi==true && !watching) return Choice(null,"监测未就绪，保持当前热点状态")
-        val due = if(wifi==false) networkAt+5000L else
+        val due = if(wifi==false) networkAt+LOSS_MS else
             stopAt?.plus(5000L) ?: ((last ?: maxOf(networkAt,sourceAt))+LOST_MS)
         val openAt=maxOf(due,fallbackAt)
         if(t>=openAt) {
@@ -161,7 +161,11 @@ class Attempts {
     fun reset(){goal=null;failures=0;retryAt=0}
     fun sync(target:Boolean?){if(target!=goal){ reset();goal=target }}
     fun failed(t:Long) {
-        retryAt=when(++failures) { 1->t+15000L; 2->t+60000L; else->Long.MAX_VALUE }
+        retryAt=when(++failures) {
+            1->t+(if(goal==true) LOSS_MS else 15000L)
+            2->t+(if(goal==true) 15000L else 60000L)
+            else->Long.MAX_VALUE
+        }
     }
     fun inCall(t:Long){retryAt=t+15000L}
 }

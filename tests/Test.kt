@@ -1,6 +1,7 @@
 import liang.hotspot.link.*
 
 fun main() {
+    testStandby()
     testFix1()
     testBackend()
     testRoute()
@@ -201,9 +202,9 @@ private fun testAirMode(){
     expect(weak.choose(60102).request==null)
     val tries=Attempts()
     tries.sync(true);tries.failed(0)
-    expect(tries.retryAt==15000L)
-    tries.failed(15000);expect(tries.retryAt==75000L)
-    tries.failed(75000);expect(tries.retryAt==Long.MAX_VALUE)
+    expect(tries.retryAt==5000L)
+    tries.failed(5000);expect(tries.retryAt==20000L)
+    tries.failed(20000);expect(tries.retryAt==Long.MAX_VALUE)
     tries.sync(false);expect(tries.retryAt==0L)
     tries.inCall(100000);expect(tries.retryAt==115000L)
     println("$checks AirSIM checks passed")
@@ -566,4 +567,115 @@ private fun testFix1() {
     p.network(false,true,180000)
     verify(p.choose(190000).request==null)
     println("$n Fix1 package, event and handoff checks passed")
+}
+
+private fun testStandby() {
+    var checks=0
+    fun expect(b:Boolean) { checks++; check(b) { "standby check $checks" } }
+    val t=DeadlineSlot()
+    expect(t.at==null && t.take(0)==null)
+    expect(t.replace(5000,true))
+    expect(!t.replace(5000,true))
+    expect(t.take(4999)==null)
+    expect(t.take(5000)==0L)
+    expect(t.take(5000)==null)
+    expect(!t.replace(null,true))
+    expect(t.replace(10200,false))
+    expect(t.replace(10200,true)) // granting access upgrades an existing deadline
+    expect(t.replace(16000,true))
+    expect(t.take(10200)==null)
+    expect(t.take(65000)==49000L) // elapsed time continues in suspend
+    expect(t.take(65001)==null)
+    expect(t.replace(80000,true))
+    expect(t.replace(Long.MAX_VALUE,false))
+    expect(t.take(90000)==null)
+    expect(AUDIT_MS>=300000L)
+    for(i in 0..15) {
+        val actual=needsAudit(i and 1!=0,i and 2!=0,i and 4!=0,i and 8!=0)
+        expect(actual==(i==5))
+    }
+
+    val p=SwitchPlan()
+    val retries=StartRetry()
+    p.observe(false,false,1000)
+    expect(p.claim(5999,true,false)==null)
+    val token=p.claim(6000,true,false)!!
+    expect(retries.finish(p,token,"未确认切换",6100)==11100L && p.pending)
+    expect(p.claim(11100,true,false)==token)
+    expect(retries.finish(p,token,"失败",11200)==26200L && p.pending)
+    expect(p.claim(26200,true,false)==token)
+    expect(retries.finish(p,token,"失败",26400)==null && !p.pending)
+    expect(p.claim(100000,true,false)==null)
+    p.observe(true,false,100001)
+    retries.reset()
+    expect(retries.finish(p,token,"失败",100002)==null)
+    val closing=p.claim(100003,true,false)!!
+    expect(retries.finish(p,closing,"失败",100004)==null && !p.pending)
+    p.observe(false,false,100005)
+    val opening=p.claim(105005,true,false)!!
+    expect(retries.finish(p,opening,"已确认",105006)==null && !p.pending)
+    expect(retries.finish(p,opening,"已符合规则",105006)==null && !p.pending)
+    expect(retries.finish(p,opening,"已取消",105006)==null && !p.pending)
+    p.observe(false,true,105007)
+    expect(retries.finish(p,opening,"失败",105008)==null && !p.pending)
+    expect(p.claim(500000,true,false)==null)
+    val attempts=Attempts()
+    attempts.sync(false)
+    attempts.failed(100); expect(attempts.retryAt==15100L)
+    attempts.failed(15100);expect(attempts.retryAt==75100L)
+    attempts.sync(true);expect(attempts.retryAt==0L)
+
+    val a=LinkPolicy(RouterTrial())
+    a.network(true,false,0)
+    a.hotspot(ON,1,10)
+    expect(!shouldVerifyDrop(true,a,a.choose(9000)))
+    a.network(false,false,10000)
+    expect(!shouldVerifyDrop(true,a,a.choose(14999)))
+    expect(shouldVerifyDrop(true,a,a.choose(15000)))
+    expect(!shouldVerifyDrop(false,a,a.choose(16000)))
+    a.network(false,true,20000)
+    expect(!shouldVerifyDrop(true,a,a.choose(100000)))
+    a.network(false,false,100001)
+    a.hotspot(OFF,0,100500)
+    expect(a.choose(105499).request==null)
+    expect(a.choose(105500).request==true)
+    expect(!shouldVerifyDrop(true,a,a.choose(105500)))
+    a.network(true,false,105501)
+    expect(a.choose(105502).request==null)
+    println("$checks standby and start retry checks passed")
+
+    val rnd=java.util.Random(388816)
+    repeat(25000) {
+        val due=DeadlineSlot()
+        val basic=SwitchPlan()
+        val air=LinkPolicy(RouterTrial())
+        val start=rnd.nextInt(3000000).toLong()
+        val target=start+5000
+        val paused=rnd.nextInt(8)==0
+        val returned=rnd.nextInt(3)==0
+        val flight=rnd.nextInt(10)==0
+        basic.observe(false,false,start)
+        air.network(false,false,start)
+        air.hotspot(OFF,UNKNOWN,start)
+        check(air.choose(start).wake==target)
+        due.replace(target,rnd.nextBoolean())
+        val before=start+rnd.nextInt(5000)
+        check(due.take(before)==null)
+        if(paused) due.replace(null,false)
+        if(returned || flight) {
+            basic.observe(returned,flight,before)
+            air.network(returned,flight,before)
+        }
+        val trigger=target+if(rnd.nextBoolean()) 0 else rnd.nextInt(600000).toLong()
+        var opens=0
+        repeat(3) { // alarm, delayed Handler and screen event can arrive in any order
+            if(due.take(trigger)!=null) {
+                val open=basic.claim(trigger,true,false)!=null && basic.connected==false
+                check(open==(air.choose(trigger).request==true))
+                if(open) opens++
+            }
+        }
+        check(opens==if(paused||returned||flight) 0 else 1)
+    }
+    println("25000 simulated lock, wake, cancellation and duplicate timer scenarios passed")
 }

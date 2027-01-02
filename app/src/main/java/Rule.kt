@@ -6,7 +6,7 @@ class Rule {
     fun update(wifi: Boolean, now: Long): Long {
         if (wifi) { lost = null; return 0 }
         val since = lost ?: now.also { lost = it }
-        return (5000L - (now - since)).coerceAtLeast(0)
+        return (LOSS_MS - (now - since)).coerceAtLeast(0)
     }
     fun elapsed(now: Long) = lost?.let { (now - it).coerceAtLeast(0) } ?: 0L
 }

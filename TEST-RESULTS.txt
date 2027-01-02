@@ -1,3 +1,5 @@
+59 standby and start retry checks passed
+25000 simulated lock, wake, cancellation and duplicate timer scenarios passed
 48 Fix1 package, event and handoff checks passed
 36 backend checks passed
 16 route evidence checks passed
@@ -7,10 +9,11 @@
 100000 simulated AirSIM events passed
 49 deterministic checks passed
 50000 simulated events passed
+22 WakeTimer checks with simulated Android alarms passed
 Compiled APK rules and standalone Kotlin rules produced identical results.
-Verified same signing certificate as v1.4 (SHA-256 57d0f19a693ed8a2cb91c3894e23063fc6b7342c3525c35531dfb90cacf854fd).
-Verified Android 14 SDK metadata, APK alignment, signing, DEX classes, libsu asset and unchanged manifest permissions.
+Verified same signing certificate as v1.5 (SHA-256 57d0f19a693ed8a2cb91c3894e23063fc6b7342c3525c35531dfb90cacf854fd).
+Verified Android 14 SDK metadata, APK alignment, signing, DEX classes, libsu asset and non-exported WakeReceiver. Only new permission is SCHEDULE_EXACT_ALARM.
 Static comparison passed for Fix1 build 160 and HotspotLink. This does not exercise an Android device.
 Fix1 reference APK SHA-256 b0f29c25b98409a2683763fa6e4f15ca93e9a86b5551057d2d91a56a199f8f07
 No physical Android/iOS device or Binder service tested.
-b8aecbae132ce599f3f6008b8d4d41f3ef48af69ad2a6c8c2909280825ef4e53  HotspotLink-1.5-Android14.apk
+bc6eb589fd94852355fb03971e77e02024f0c378e57a452b7ccb18d393ae802f  HotspotLink-1.6-Android14.apk

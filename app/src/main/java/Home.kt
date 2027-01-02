@@ -46,6 +46,8 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
     private lateinit var toggle:Button
     private lateinit var grant:Button
     private lateinit var optimize:Button
+    private lateinit var alarmAccess:Button
+    private lateinit var audit:CheckBox
     private val teal=0xff00675b.toInt()
     private val ink=0xff15362f.toInt()
     private val muted=0xff4a635e.toInt()
@@ -110,6 +112,11 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
         battery.text=if(exempt) "已允许忽略电池优化。请在系统中允许热点联动自启动和后台运行。"
             else "电池优化可能推迟熄屏切换。可单独为热点联动申请豁免，这可能增加耗电。"
         optimize.text=if(exempt) "查看应用设置" else "允许锁屏运行"
+        val exact=preciseWake
+        battery.append(if(exact) "\n精确唤醒可用。断网后由系统和应用双重计时。"
+            else "\n精确唤醒未开启。深度待机可能推迟 5 秒切换，可在「闹钟和提醒」中允许。")
+        alarmAccess.visibility=if(exact) View.GONE else View.VISIBLE
+        audit.isChecked=auditEnabled
         logs.text=prefs.getString("log","暂无记录")
     }
     private fun launchSettings(vararg intents:Intent) {
@@ -154,7 +161,7 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
             setOnClickListener { action() }
             this@button.addView(this, LinearLayout.LayoutParams(-1,-2).apply { topMargin=dp(8) })
         }
-        box.label("热点联动   /   1.5",15,teal,true)
+        box.label("热点联动   /   1.6",15,teal,true)
         val overview=card()
         status=overview.label("",24,ink,true)
         state=overview.label("",14,teal)
@@ -273,6 +280,24 @@ class Home:Activity(),SharedPreferences.OnSharedPreferenceChangeListener {
             else launchSettings(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,appUri),
                 Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),details)
         }
+        alarmAccess=standby.button(false) {
+            launchSettings(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,appUri),
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,appUri))
+        }.apply { text="允许精确唤醒" }
+        audit=CheckBox(this).apply {
+            text="锁屏漏报补检"
+            setTextColor(ink)
+            textSize=16f
+            isChecked=auditEnabled
+            setOnCheckedChangeListener { _,v->
+                if(v!=auditEnabled) {
+                    prefs.edit().putBoolean("auditScreenOff",v).apply()
+                    if(enabled) startForegroundService(Intent(this@Home,Monitor::class.java))
+                }
+            }
+            standby.addView(this)
+        }
+        standby.label("若亮屏时才发现断网，可开启补检。熄屏且仍显示连着 Wi-Fi 时约每 5 分钟检查一次，系统可能延后，会增加耗电。正常断网仍等 5 秒。",13,muted)
         standby.label("若使用 Shizuku，重启后请检查服务。首次启用前请设置热点密码，热点可能消耗移动流量。",13,muted)
         val history=card()
         history.label("最近记录",18,ink,true)
