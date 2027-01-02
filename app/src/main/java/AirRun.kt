@@ -1,6 +1,5 @@
 package liang.hotspot.link
 
-import android.app.AlarmManager
 import android.content.Context
 import android.os.*
 import android.provider.Settings
@@ -35,7 +34,6 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
     }
     private val attempts=Attempts()
     private val h=Handler(Looper.getMainLooper())
-    private val alarms=ctx.getSystemService(AlarmManager::class.java)!!
     private val lock=ctx.power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"HotspotLink:Air")
         .apply { setReferenceCounted(false) }
     private var feed="等待控制服务"
@@ -63,7 +61,20 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
             }
         }.start()
     }
-    private var session=0
+    @Volatile private var session=0
+    private var listeningTo:AirTarget?=null
+    private val requests=java.util.concurrent.Executors.newSingleThreadExecutor()
+    // Refresh after an AirSIM install, replacement or disable event. Rebinding
+    // invalidates callbacks from the previous UID and all prior stability samples.
+    fun packagesChanged(force:Boolean=false) {
+        val b=bridge ?: return
+        if(!active()) return
+        val target=ctx.selectedAirTarget()
+        if(force || target!=listeningTo) {
+            detach()
+            attach(b)
+        }
+    }
     private var lastMessage=""
     private var network:Set<Long>?=null
     private var validated:Set<Long> = emptySet()
@@ -73,9 +84,10 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
     @Volatile private var goal:Boolean?=null
     @Volatile private var revision=0L
     private var probeGoal=false
-    private val timer=Runnable { checkNetwork() }
-    private val alarm=AlarmManager.OnAlarmListener { checkNetwork() }
-    private var scheduled=0L
+    private val timer=WakeTimer(ctx,WakeTimer.SWITCH) { checkNetwork() }
+    // A cached ON value may predate a missed SoftAP callback. Verify once in
+    // the control process when the five-second wait actually expires.
+    private var verifyAfterDrop=false
     private fun now()=SystemClock.elapsedRealtime()
     private fun airplane()=Settings.Global.getInt(ctx.contentResolver,Settings.Global.AIRPLANE_MODE_ON,0)!=0
     private fun active()=current && ctx.enabled && ctx.airMode
@@ -83,9 +95,8 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
         if(lastMessage!=s) { lastMessage=s; report(s) }
     }
     fun networkSignature()=network
-    fun checkNetwork() {
+    fun checkNetwork(paths:WifiPaths=ctx.wifiPaths()) {
         if(!active()) return
-        val paths=ctx.wifiPaths()
         val ids=paths.ids
         val changed=network!=ids || (validated.isNotEmpty() && paths.usable && validated!=paths.validated)
         if(changed || validated!=paths.validated) evidenceId++
@@ -94,8 +105,8 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
         if(policy.network(ids.isNotEmpty(),airplane(),now(),changed)) {
             revision++
             attempts.reset()
-            if(!policy.flight && ids.isEmpty() && Monitor.authorized() && policy.ap!=ON)
-                lock.acquire(8000)
+            verifyAfterDrop=!policy.flight && ids.isEmpty()
+            if(verifyAfterDrop && bridge!=null) lock.acquire(8500L)
         }
         if(trial?.validation(paths.usable && !policy.flight)==true) {
             revision++
@@ -108,10 +119,14 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
         bridge=b
         val id=++session
         attempts.reset()
-        feed="连接 AirSIM 监测"
+        val target=ctx.selectedAirTarget()
+        listeningTo=target
+        val title=target?.title.orEmpty()
+        feed=if(target!=null) "连接 AirSIM · $title" else ctx.airChoice.missing()
+        ctx.logLine(feed)
         val sink=object:Binder() {
             override fun onTransact(code:Int,data:Parcel,reply:Parcel?,flags:Int):Boolean {
-                if(code !in FEED_AP..FEED_ABSENT) return super.onTransact(code,data,reply,flags)
+                if(code !in FEED_AP..FEED_MISMATCH) return super.onTransact(code,data,reply,flags)
                 data.enforceInterface(EVENT_DESCRIPTOR)
                 val state=data.readInt()
                 val count=data.readInt()
@@ -138,14 +153,15 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
                         }
                         else -> {
                             evidenceId++
-                            if(code==FEED_ERROR && fallback()) return@post
-                            policy.source(code==FEED_START,now())
+                            if((code==FEED_ERROR || code==FEED_MISMATCH) && fallback()) return@post
+                            policy.source(code==FEED_START,t)
                             feed=when(code) {
-                                FEED_START->FEED_ON
-                                FEED_ABSENT->FEED_MISSING
+                                FEED_START->"$FEED_ON · $title"
+                                FEED_ABSENT->ctx.airChoice.missing()
+                                FEED_MISMATCH->"AirSIM 身份核对失败，请暂停后重新启用"
                                 else->FEED_UNAVAILABLE
                             }
-                            if(code!=FEED_START) note("$feed，按失联保护")
+                            if(code!=FEED_START) ctx.logLine(feed)
                         }
                     }
                     evaluate()
@@ -153,18 +169,19 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
                 return true
             }
         }
-        Thread {
-            val uid=runCatching { ctx.packageManager.getApplicationInfo(AIRSIM_PACKAGE,0).uid }.getOrDefault(-1)
-            runCatching { if(active() && bridge===b) b.watchLink(sink,uid) }.onFailure {
+        requests.execute {
+            runCatching {
+                if(active() && session==id && bridge===b) b.watchLink(sink,target)
+            }.onFailure {
                 h.post { if(active() && session==id) {
                     if(fallback()) return@post
                     feed=FEED_UNAVAILABLE
                     policy.source(false,now())
-                    note("$feed，按失联保护")
+                    ctx.logLine(feed)
                     evaluate()
                 } }
             }
-        }.start()
+        }
         checkNetwork()
     }
     fun detach() {
@@ -172,6 +189,8 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
         evidenceId++
         revision++
         bridge=null
+        listeningTo=null
+        lastSignal=null
         policy.hotspot(UNKNOWN,UNKNOWN,now())
         policy.source(false,now())
         feed="等待控制服务"
@@ -183,41 +202,27 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
     private fun release(){ if(lock.isHeld) lock.release() }
     fun close() {
         current=false
+        requests.shutdownNow()
         detach()
         info=""
         lastSignal=null
         h.removeCallbacksAndMessages(null)
     }
-    private fun cancel() {
-        h.removeCallbacks(timer)
-        if(scheduled!=0L) {
-            runCatching { alarms.cancel(alarm) }
-            scheduled=0L
-        }
-    }
-    // One replaceable deadline, never a periodic wake-up. Handler is a fallback.
-    private fun schedule(at:Long?) {
-        if(at==null || at==Long.MAX_VALUE) { cancel();return }
-        if(scheduled==at && at>now()) return
-        cancel()
-        scheduled=at
-        val delay=(at-now()).coerceAtLeast(1)
-        h.postDelayed(timer,delay)
-        if(delay>5000 || !lock.isHeld) runCatching {
-            alarms.setExact(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, "HotspotLink:VoWLAN",alarm,h)
-        }
-    }
+    private fun cancel() = timer.cancel()
+    private fun schedule(at:Long?) = timer.schedule(at)
     private fun evaluate() {
         if(!active()) return
         val at=now()
-        val decision=policy.choose(at)
+        val normal=policy.choose(at)
+        val decision=if(shouldVerifyDrop(verifyAfterDrop,policy,normal))
+            Choice(true,"断网满 5 秒，核对热点状态") else normal
         val desired=decision.request
         if(goal!=desired || probeGoal!=decision.probe) {
             goal=desired
             probeGoal=decision.probe
             revision++
         }
-        lastSignal=policy.last
+        lastSignal=policy.lastSeen
         val apText=when(policy.ap) {
             ON->if(policy.clients<0) "热点开启 · 设备数未知" else "热点开启 · ${policy.clients} 台设备"
             OFF->"热点已关"
@@ -271,7 +276,7 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
                 busy=false
                 release()
                 if(!active()) return@post
-                val success=result=="已确认" || result=="已符合规则"
+                val success=confirmed(result)
                 if(probe && (success || policy.ap==OFF || policy.ap==10 ||
                     result.startsWith("已请求") || result.startsWith("未确认") ||
                     result.startsWith("失败") || bridge!==b || !b.isBinderAlive)) {
@@ -284,6 +289,8 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
                 if(!b.isBinderAlive) { broken(); return@post }
                 if(controlFailure(result) && fallback()) return@post
                 if(success) {
+                    if(desired && policy.wifi==false && network==paths.ids && !policy.flight)
+                        verifyAfterDrop=false
                     val target=if(desired) ON else OFF
                     if(policy.ap!=target && (token==revision || policy.ap !in listOf(OFF,ON)))
                         policy.hotspot(target,UNKNOWN,now())
@@ -293,6 +300,11 @@ class AirRun(private val ctx:Context, private val report:(String)->Unit, private
                 } else if(result!="已取消") {
                     attempts.failed(now())
                     if(attempts.retryAt==Long.MAX_VALUE) note("切换多次失败，请检查权限并重新启用")
+                    else if(desired) {
+                        val wait=(attempts.retryAt-now()).coerceAtLeast(0)
+                        if(wait<=LOSS_MS) lock.acquire(8000L)
+                        note("热点未确认，${(wait+999)/1000} 秒后重试")
+                    }
                 }
                 checkNetwork()
             }

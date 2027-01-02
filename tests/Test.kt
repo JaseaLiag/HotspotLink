@@ -1,6 +1,8 @@
 import liang.hotspot.link.*
 
 fun main() {
+    testStandby()
+    testFix1()
     testBackend()
     testRoute()
     testReturn()
@@ -165,7 +167,7 @@ private fun testAirMode(){
     b.source(false,333002)
     expect(b.choose(333003).request==null)
     b.hotspot(OFF,UNKNOWN,333003)
-    expect(b.choose(378001).request==true)
+    expect(b.choose(378001).request==null) // A broken reader cannot establish silence.
     val c=plan(true,ON,0)
     c.traffic(0);c.traffic(15000);c.traffic(30000)
     expect(c.choose(30000).request==false)
@@ -200,9 +202,9 @@ private fun testAirMode(){
     expect(weak.choose(60102).request==null)
     val tries=Attempts()
     tries.sync(true);tries.failed(0)
-    expect(tries.retryAt==15000L)
-    tries.failed(15000);expect(tries.retryAt==75000L)
-    tries.failed(75000);expect(tries.retryAt==Long.MAX_VALUE)
+    expect(tries.retryAt==5000L)
+    tries.failed(5000);expect(tries.retryAt==20000L)
+    tries.failed(20000);expect(tries.retryAt==Long.MAX_VALUE)
     tries.sync(false);expect(tries.retryAt==0L)
     tries.inCall(100000);expect(tries.retryAt==115000L)
     println("$checks AirSIM checks passed")
@@ -482,4 +484,198 @@ private fun testRoute() {
     verify(!RouteEvidence.matches(sequenceOf(listen,row()),uid,emptySet()))
     verify(!RouteEvidence.matches(sequenceOf(row(state="0A",owner=0),row(owner=0)),0,keys))
     println("$n route evidence checks passed")
+}
+
+private fun testFix1() {
+    var n=0
+    fun verify(value:Boolean) { ++n; check(value){"Fix1 case $n failed"} }
+    val fix=AirTarget(AirVariant.FIX,10214,"0.9.12-vowlanfix.1")
+    val stock=AirTarget(AirVariant.OFFICIAL,10429,"0.9.12")
+    val both=listOf(stock,fix)
+    verify(fix.variant.id=="com.airsim.phonecontrol.vowlan143test")
+    verify(stock.variant.id=="com.airsim.phonecontrol.standalone")
+    verify(AirVariant.known(fix.variant.id))
+    verify(!AirVariant.known(fix.variant.id+".test"))
+    verify(AirChoice.from(null).select(listOf(fix))==fix)
+    verify(AirChoice.from("invalid").select(both)==fix)
+    verify(AirChoice.AUTO.select(both.reversed())==fix)
+    verify(AirChoice.AUTO.select(listOf(stock))==stock)
+    verify(AirChoice.AUTO.select(listOf(fix.copy(enabled=false),stock))==stock)
+    verify(AirChoice.AUTO.select(listOf(fix.copy(uid=-1),stock))==stock)
+    verify(AirChoice.AUTO.select(emptyList())==null)
+    verify(AirChoice.FIX.select(listOf(stock))==null)
+    verify(AirChoice.OFFICIAL.select(listOf(fix))==null)
+    verify(AirChoice.OFFICIAL.select(both)==stock)
+    verify(AirChoice.FIX.select(both)==fix)
+    verify(AirChoice.FIX.select(listOf(fix.copy(enabled=false)))==null)
+    verify(fix.matches(AirVariant.FIX.wire,10214))
+    verify(!fix.matches(AirVariant.FIX.wire,stock.uid))
+    verify(!stock.matches(AirVariant.FIX.wire,stock.uid))
+    verify(!fix.copy(uid=2000).matches(AirVariant.FIX.wire,2000))
+    verify(!fix.copy(enabled=false).matches(AirVariant.FIX.wire,10214))
+    verify(AirVariant.fromWire(0)==null && AirVariant.fromWire(-1)==null)
+    verify(AirVariant.fromWire(1)==AirVariant.FIX && AirVariant.fromWire(2)==AirVariant.OFFICIAL)
+    verify(fix.title.contains("0.9.12-vowlanfix.1"))
+    val epoch=1800000000123L
+    val prefix="         1800000000.123  2582  3441 I AirSIMBridge: "
+    val marker="vowlan_control_forwarded method=GET path=/api/events"
+    verify(Regex(AirMarker.LOG_FILTER).containsMatchIn(marker+"\u0000"))
+    verify(AirMarker.parse(prefix+marker,epoch,epoch+321)==Signal.TRAFFIC)
+    verify(AirMarker.parse(prefix.replace("Bridge:","Bridge  :")+marker,epoch,epoch)==Signal.TRAFFIC)
+    verify(AirMarker.parse(prefix.replace("AirSIMBridge","OtherAirSIMBridge")+marker,epoch,epoch)==null)
+    verify(AirMarker.parse(prefix+marker+"-other",epoch,epoch)==null)
+    verify(AirMarker.parse(prefix+"vowlan_control_listening port=7592",epoch,epoch)==null)
+    verify(AirMarker.parse(prefix+"vowlan_service_destroyed",epoch,epoch)==Signal.STOP)
+    val p=LinkPolicy(RouterTrial())
+    p.network(false,false,0)
+    p.source(true,10)
+    p.hotspot(OFF,0,100)
+    p.traffic(140)
+    verify(p.lastSeen==140L && p.last==null)
+    verify(p.choose(4999).request==null)
+    verify(p.choose(5000).request==true)
+    p.hotspot(ON,1,5500)
+    p.traffic(5600)
+    verify(p.lastSeen==5600L && p.last==null)
+    p.network(true,false,6000)
+    p.trial!!.validation(true)
+    p.choose(6000)
+    verify(p.lastSeen==null && p.last==null)
+    p.traffic(5999)
+    verify(!p.choose(26000).probe)
+    p.traffic(26200)
+    verify(p.choose(26201).probe)
+    p.hotspot(OFF,UNKNOWN,27000)
+    p.startTrial(27000,true)
+    p.traffic(27001)
+    verify(p.last==null && p.lastSeen==null)
+    p.traffic(33000)
+    verify(p.last==33000L && p.lastSeen==33000L)
+    p.traffic(39000)
+    verify(!p.trial!!.testing && !p.trial!!.restore)
+    p.source(false,40000)
+    verify(p.last==null && p.lastSeen==null && p.samples==0)
+    verify(p.choose(120000).request==null)
+    p.source(true,121000)
+    p.traffic(119000)
+    verify(p.lastSeen==null)
+    verify(p.choose(165999).request==null)
+    verify(p.choose(166000).request==true)
+    p.source(false,170000)
+    p.network(false,false,171000)
+    verify(p.choose(176000).request==true)
+    p.network(false,true,180000)
+    verify(p.choose(190000).request==null)
+    println("$n Fix1 package, event and handoff checks passed")
+}
+
+private fun testStandby() {
+    var checks=0
+    fun expect(b:Boolean) { checks++; check(b) { "standby check $checks" } }
+    val t=DeadlineSlot()
+    expect(t.at==null && t.take(0)==null)
+    expect(t.replace(5000,true))
+    expect(!t.replace(5000,true))
+    expect(t.take(4999)==null)
+    expect(t.take(5000)==0L)
+    expect(t.take(5000)==null)
+    expect(!t.replace(null,true))
+    expect(t.replace(10200,false))
+    expect(t.replace(10200,true)) // granting access upgrades an existing deadline
+    expect(t.replace(16000,true))
+    expect(t.take(10200)==null)
+    expect(t.take(65000)==49000L) // elapsed time continues in suspend
+    expect(t.take(65001)==null)
+    expect(t.replace(80000,true))
+    expect(t.replace(Long.MAX_VALUE,false))
+    expect(t.take(90000)==null)
+    expect(AUDIT_MS>=300000L)
+    for(i in 0..15) {
+        val actual=needsAudit(i and 1!=0,i and 2!=0,i and 4!=0,i and 8!=0)
+        expect(actual==(i==5))
+    }
+
+    val p=SwitchPlan()
+    val retries=StartRetry()
+    p.observe(false,false,1000)
+    expect(p.claim(5999,true,false)==null)
+    val token=p.claim(6000,true,false)!!
+    expect(retries.finish(p,token,"未确认切换",6100)==11100L && p.pending)
+    expect(p.claim(11100,true,false)==token)
+    expect(retries.finish(p,token,"失败",11200)==26200L && p.pending)
+    expect(p.claim(26200,true,false)==token)
+    expect(retries.finish(p,token,"失败",26400)==null && !p.pending)
+    expect(p.claim(100000,true,false)==null)
+    p.observe(true,false,100001)
+    retries.reset()
+    expect(retries.finish(p,token,"失败",100002)==null)
+    val closing=p.claim(100003,true,false)!!
+    expect(retries.finish(p,closing,"失败",100004)==null && !p.pending)
+    p.observe(false,false,100005)
+    val opening=p.claim(105005,true,false)!!
+    expect(retries.finish(p,opening,"已确认",105006)==null && !p.pending)
+    expect(retries.finish(p,opening,"已符合规则",105006)==null && !p.pending)
+    expect(retries.finish(p,opening,"已取消",105006)==null && !p.pending)
+    p.observe(false,true,105007)
+    expect(retries.finish(p,opening,"失败",105008)==null && !p.pending)
+    expect(p.claim(500000,true,false)==null)
+    val attempts=Attempts()
+    attempts.sync(false)
+    attempts.failed(100); expect(attempts.retryAt==15100L)
+    attempts.failed(15100);expect(attempts.retryAt==75100L)
+    attempts.sync(true);expect(attempts.retryAt==0L)
+
+    val a=LinkPolicy(RouterTrial())
+    a.network(true,false,0)
+    a.hotspot(ON,1,10)
+    expect(!shouldVerifyDrop(true,a,a.choose(9000)))
+    a.network(false,false,10000)
+    expect(!shouldVerifyDrop(true,a,a.choose(14999)))
+    expect(shouldVerifyDrop(true,a,a.choose(15000)))
+    expect(!shouldVerifyDrop(false,a,a.choose(16000)))
+    a.network(false,true,20000)
+    expect(!shouldVerifyDrop(true,a,a.choose(100000)))
+    a.network(false,false,100001)
+    a.hotspot(OFF,0,100500)
+    expect(a.choose(105499).request==null)
+    expect(a.choose(105500).request==true)
+    expect(!shouldVerifyDrop(true,a,a.choose(105500)))
+    a.network(true,false,105501)
+    expect(a.choose(105502).request==null)
+    println("$checks standby and start retry checks passed")
+
+    val rnd=java.util.Random(388816)
+    repeat(25000) {
+        val due=DeadlineSlot()
+        val basic=SwitchPlan()
+        val air=LinkPolicy(RouterTrial())
+        val start=rnd.nextInt(3000000).toLong()
+        val target=start+5000
+        val paused=rnd.nextInt(8)==0
+        val returned=rnd.nextInt(3)==0
+        val flight=rnd.nextInt(10)==0
+        basic.observe(false,false,start)
+        air.network(false,false,start)
+        air.hotspot(OFF,UNKNOWN,start)
+        check(air.choose(start).wake==target)
+        due.replace(target,rnd.nextBoolean())
+        val before=start+rnd.nextInt(5000)
+        check(due.take(before)==null)
+        if(paused) due.replace(null,false)
+        if(returned || flight) {
+            basic.observe(returned,flight,before)
+            air.network(returned,flight,before)
+        }
+        val trigger=target+if(rnd.nextBoolean()) 0 else rnd.nextInt(600000).toLong()
+        var opens=0
+        repeat(3) { // alarm, delayed Handler and screen event can arrive in any order
+            if(due.take(trigger)!=null) {
+                val open=basic.claim(trigger,true,false)!=null && basic.connected==false
+                check(open==(air.choose(trigger).request==true))
+                if(open) opens++
+            }
+        }
+        check(opens==if(paused||returned||flight) 0 else 1)
+    }
+    println("25000 simulated lock, wake, cancellation and duplicate timer scenarios passed")
 }
